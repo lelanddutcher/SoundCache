@@ -75,6 +75,9 @@ rm -rf "$APP/Contents/Frameworks/ms-playwright" "$APP/Contents/Resources/ms-play
 mkdir -p "$DEST"
 /usr/bin/ditto -x -k "$ZIP" "$DEST"
 touch "$DEST/INSTALLATION_COMPLETE"
+# Playwright writes this marker on the first launch if it is missing. Inside a signed app that
+# adds an unsealed file and breaks the signature, so ship it and let the signature cover it.
+touch "$DEST/DEPENDENCIES_VALIDATED"
 EXE="$DEST/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
 if [ ! -x "$EXE" ]; then
   echo "Unexpected archive layout: $EXE is missing" >&2
