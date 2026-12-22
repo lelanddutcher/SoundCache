@@ -151,6 +151,8 @@ def estimate_bpm(samples: np.ndarray, sample_rate: int = DECODE_RATE) -> tuple[f
     is_peak &= own >= 0.5 * own.max()
     candidates = np.flatnonzero(is_peak) if is_peak.any() else np.array([int(np.argmax(score))])
     top = score[candidates].max()
+    if top <= 0:  # no lag repeats at all: a short clip with no beat
+        return None, 0.0
     near = candidates[score[candidates] >= 0.9 * top]
     best = int(near.min())  # smallest lag = fastest tempo among the near-ties
     lag = float(lags[best])
