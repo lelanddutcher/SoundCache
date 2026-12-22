@@ -2,76 +2,96 @@
 
 ![Sound Cache](docs/images/banner.png)
 
-**Hoard your favorite sounds.** A local-first desktop app that saves TikTok, Instagram, and YouTube sounds into a folder that is *yours*: searchable, tagged, offline, and unbothered.
+Sound Cache is a free Mac app that saves sounds from TikTok, Instagram and YouTube into a searchable folder on your Mac.
 
-[soundcache.io](https://soundcache.io) &nbsp;·&nbsp; [Blog](https://soundcache.io/blog/) &nbsp;·&nbsp; [Pair your iPhone](https://soundcache.io/shortcut/)
+[soundcache.io](https://soundcache.io) &nbsp;·&nbsp; [Get a sound in the browser](https://soundcache.io/get/) &nbsp;·&nbsp; [Download the latest release](https://github.com/lelanddutcher/SoundCache/releases/latest) &nbsp;·&nbsp; [Pair your iPhone](https://soundcache.io/shortcut/)
 
-`local-first` &nbsp;·&nbsp; `no login` &nbsp;·&nbsp; `no cloud` &nbsp;·&nbsp; `GPU transcripts` &nbsp;·&nbsp; macOS today (it is Python, so Windows and Linux are an easy port)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/demo-still.webp">
+  <img src="docs/images/demo.webp" width="900" alt="A sound is shared from an iPhone and appears in Sound Cache. The library is searched by a lyric, then by a creator, and sorted by most used. Sounds are dragged into collections, and one is dragged onto a video timeline.">
+</picture>
+
+<sub>The app screens are real, with made-up songs. The phone and timeline are drawn.</sub>
 
 </div>
+
+Needs an Apple Silicon Mac with macOS 13 or later. The app is signed and notarized by Apple.
 
 ## Why
- 
-TikTok will not let you save the sound. "Favorites" are bookmarks that vanish the moment a video is deleted, a track is taken down, or an account goes private. Screen-recording is lossy, the sketchy mp3 sites are malware, and the link you texted yourself rots in your notes.
 
-Sound Cache fixes that permanently. You save a sound once and it lands as a real, tagged audio file in a local folder you own, complete with the title, artist, artwork, transcript, and example videos, so your FYP's greatest hits outlive platform churn. Built for the **editors and creators** who need the trends offline and organized.
+A favorite on TikTok is a bookmark. The sound can still be deleted or go private. Sound Cache saves the audio file to a folder you choose, so you still have it when the post is gone.
 
-## How it works
+I built it for editing. You find the sound by the words in it and drag it into your timeline.
 
-<div align="center">
+## How to get started
 
-</div>
+1. **Download the app.** Get it from [Releases](https://github.com/lelanddutcher/SoundCache/releases/latest) and drag it to Applications.
+2. **Connect TikTok.** Open **Settings**, click **Connect TikTok** and log in. Any account works. You need this to save TikTok sounds.
+3. **Pair your iPhone.** In **Settings**, click **Create pairing code**, then **Pair iPhone**. Scan the QR code and add the shortcut.
 
-1. On TikTok, **tap the sound** (the spinning disc) to open its sound page.
-2. Tap **Share ↗**, then **More •••**, then **Save to Sound Cache**.
-3. The share sheet hands off the *link* (never your audio) to a tiny relay keyed to your personal pair code.
-4. Your desktop pulls the link, downloads the real audio with your own logged-in session, and files it with artwork plus a transcript.
+Then, in TikTok, tap the spinning disc to open the sound. Tap **Share**, then **More**, then **Save to Sound Cache**. Your Mac downloads it while the app is open.
 
-One tap on your phone, and a fully-tagged file appears on your computer. Offline. Unbothered. The relay only ever holds a link on its way to you, with no account, no files, and no tracking.
+On the Mac you can also press **Command-L** and paste a link.
 
-Setup:
+If you paired before November 2026, create a new pairing code and scan the new QR code.
 
-1. Download and install the Sound Cache Mac app from [Releases](https://github.com/lelanddutcher/SoundCache/releases/latest).
-2. Click the settings button in the lower left, then click Pair iPhone.
-3. Scan the QR code and install the iOS Shortcut.
+## What it does
 
-The app pairs through the public relay at `https://api.soundcache.io`. If you paired before November 2026, your old pairing was on a relay that no longer exists: update the app, create a new pairing code, and scan the new QR.
+- Saves each sound as an audio file with its title, creator, artwork and transcript.
+- Transcribes speech and lyrics on your Mac, so you can search by the words.
+- Searches title, artist, tags and music ID too.
+- Sorts by most used, recently cached, title or BPM (beats per minute).
+- Shows a waveform for each sound. Click anywhere on it to play from there.
+- Groups sounds into Favorites and sorting bins (your own collections).
+- Lets you drag a sound into Premiere Pro, DaVinci Resolve or CapCut.
+- Keeps everything as normal files that you can open in Finder.
 
-*Caching from TikTok REQUIRES an active logged-in session on your computer.*
-1. Click Settings in the Sound Cache app.
-2. Click Connect TikTok.
-3. Log in with *any* account. A burner account works, because the app only needs an active web session.
+![Sound Cache library: a list of sounds with artwork, waveforms, length, BPM and use counts](docs/images/app-library.png)
 
-## Features
+## Where it works
 
-![Sound Cache library](docs/images/app-screenshot.png)
+| Site | In the browser ([soundcache.io/get](https://soundcache.io/get/)) | In the Mac app |
+| --- | --- | --- |
+| TikTok | Video posts, photo posts and short links | The same links, plus sound pages. It can trace a video back to the full sound it used. |
+| Instagram | No | Audio from public Reels and video posts |
+| YouTube | No | Videos and Shorts. YouTube sometimes refuses, so try again later. |
 
-- **File-native vault.** A `metadata.json` per sound is the source of truth; SQLite is a disposable, rebuildable full-text cache. Everything stays browsable in Finder or on a NAS even if the app never runs.
-- **Audition in one click.** Every sound gets a loudness waveform and BPM. Click anywhere on a waveform to play from that spot, so a beat drop or a quiet break is easy to find. Rows show the real song name, not just the creator.
-- **Search by anything.** Title, artist, music ID, tags, spoken phrase (transcript), usage and popularity, status, or local-media state.
-- **Rich ingest.** Multi-platform (TikTok, Instagram, YouTube) via yt-dlp with a Playwright capture fallback; pulls artwork, popularity, transcript, and example videos. A shared TikTok video resolves back to its underlying sound so you cache the clean full track, not the trimmed clip.
-- **GPU transcripts.** On-device speech-to-text via Whisper, accelerated on your hardware: Apple's MLX runs it on the Apple-Silicon GPU, NVIDIA cards get CUDA automatically, and everything else falls back to a fast CPU path. A background enrichment cycle quietly fills in anything still missing a transcript.
-- **Spotify links.** When a sound maps to a commercial track, Sound Cache captures the Spotify link so you can jump straight to the original.
-- **Editor-friendly.** Drag a sound out of the window to drop the audio file straight into Premiere, Resolve, or CapCut. Favorites, sorting bins, duplicate review, and archive-health coverage are all built in.
-- **Private pairing.** A one-time pair code links your phone's share sheet to your desktop, and the lower-left badge confirms the connection at a glance.
-- **Portable by design.** Sound names with kaomoji, emoji, or exotic Unicode are sanitized for any filesystem (byte-accurate length caps, NFC normalization, emoji sequences preserved) so your vault copies cleanly to a NAS or another drive.
- 
-## Privacy and security
+The browser tool works on iPhone, Android and computers. It gives you files for creators' own sounds. For commercial songs it gives you Spotify and Apple Music links.
 
-Local-first means what it says. Your collection lives on your machine, not on a server. There is no account, so there is nothing to leak.
+## Privacy
 
-- The **relay** only ever holds a link briefly on its way to your desktop (24-hour TTL), never your files and never a profile of you, and you can stop it in one click.
-- Submitted URLs are validated (http and https only; private, reserved, and cloud-metadata hosts rejected) at the relay **and** again at the desktop before any fetch. It is SSRF-hardened, with a safe-redirect handler.
-- All request fields are length-bounded, per-pair-code flood caps protect your inbox, and logs redact URLs and never store free-form notes server-side.
-- Opt-in leaderboard telemetry is anonymized (a sound id, title, and platform only): no account, no device secret, no paths.
+Your sounds, notes and TikTok login stay on your Mac. There is no Sound Cache account.
 
-Full [Privacy Policy](https://soundcache.io/privacy/) and [Terms of Use](https://soundcache.io/terms/), including the anti-piracy notice, live on the site.
+**Phone sharing.** Your iPhone sends a link to a small server, called the relay. It never sends audio.
 
-## Tech
+- The relay stores the link, where it came from and any note sent with it.
+- It deletes them when your Mac picks them up. A link that is not picked up expires after 30 days.
+- It stores your pairing code only as a hash (a scrambled form). The pairing expires after 30 days without your Mac checking in.
 
-Python 3.12 &nbsp;·&nbsp; PySide6 (Qt6) desktop &nbsp;·&nbsp; relay on Cloudflare Workers with D1 &nbsp;·&nbsp; SQLite FTS5 &nbsp;·&nbsp; yt-dlp and Playwright for ingest &nbsp;·&nbsp; faster-whisper and MLX for transcription.
+**Leaderboard. This is off unless you turn it on.** If you turn it on, the app sends the ID, platform, title and artist of each sound you save to a public "most saved" list. The server keeps these with the time of the save. It sends no account, file path or pairing code. The setting is **Share my saves on the public leaderboard**, in **Settings**. In version 0.5.0 and earlier it was on unless you turned it off.
 
-## Run it (dev)
+The app also checks soundcache.io for updates. It downloads speech models from Hugging Face the first time it needs them.
+
+[Privacy policy](https://soundcache.io/privacy/) &nbsp;·&nbsp; [Terms of use](https://soundcache.io/terms/)
+
+## Questions
+
+**Is it free?**
+Yes. It is free and open source under the MIT license.
+
+**Is there a Windows or Android app?**
+No, the app is only for Mac. The [browser tool](https://soundcache.io/get/) works on Windows and Android.
+
+**Why does it need my TikTok login?**
+TikTok only shows sound pages to people who are logged in. The login is stored on your Mac.
+
+**Can I use a saved sound in my own video?**
+Saving a file does not give you permission to publish it. Ask the creator or license the track first.
+
+**Can I move my library to another drive?**
+Yes. Sounds are normal files with a `metadata.json` next to each one. The search index can be rebuilt from them.
+
+## Run it from source
 
 ```bash
 # 1. External tools. TikTok sound capture drives a real browser via Playwright;
@@ -80,7 +100,7 @@ brew install node ffmpeg yt-dlp           # macOS (use your package manager else
 npm install                               # installs Playwright into ./node_modules
 npx playwright install chromium           # one-time browser download
 
-# 2. Python app.
+# 2. Python app (Python 3.11 or later).
 python -m venv ~/venvs/sound-cache && source ~/venvs/sound-cache/bin/activate
 pip install -e ".[gui,ingest]"            # GUI + on-device transcription + yt-dlp
 sound-vault                               # launch the desktop app
@@ -88,23 +108,23 @@ sound-vault                               # launch the desktop app
 ```
 
 > **You need an active TikTok session.** TikTok serves a sound's audio only to a
-> logged-in browser, so the first run walks you through **Connect TikTok**, a
-> one-time login the app keeps locally on your machine and never uploads. Without
-> Node, Playwright, and Chromium the app still runs, but TikTok sound capture is
-> disabled, and the in-app prompts tell you exactly what is missing.
+> logged-in browser. Run **Connect TikTok** once. The app keeps the login on your
+> machine and never uploads it. Without Node, Playwright and Chromium the app still
+> runs, but TikTok sound capture is off. The app tells you what is missing.
 
-**Apple Silicon note.** The transcription engines ship as native arm64 wheels. Launch the app natively (not under Rosetta) so the GPU path can load; the bundled launcher forces the arm64 slice for you, and the app warns you if it ever finds itself translated.
+**Apple Silicon note.** The transcription engines are native arm64 packages. Launch the app natively, not under Rosetta, so they can use the GPU. The app warns you if it is running under Rosetta.
 
-Tests: `pytest -q` (set `SOUND_VAULT_DISABLE_RELAY_POLL=1 SOUND_VAULT_DISABLE_TRANSCRIBE=1` for a fast offline run).
+Tests:
+
+```bash
+pip install -e ".[dev]"
+SOUND_VAULT_DISABLE_RELAY_POLL=1 SOUND_VAULT_DISABLE_TRANSCRIBE=1 pytest -q
+```
 
 ## License
 
-[MIT](LICENSE). Sound Cache is a tool for personal organization of sounds you are entitled to use; please respect creators' rights and platform terms.
+[MIT](LICENSE). Use Sound Cache for sounds you are allowed to use. Respect creators' rights and each platform's terms.
 
 ---
-
-<div align="center">
-now go forth and hoard ✦ &nbsp;·&nbsp; <a href="https://soundcache.io">soundcache.io</a>
-</div>
 
 [![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
