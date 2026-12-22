@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import sys
+import threading
 from typing import Any, Callable
 
 from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
@@ -183,6 +186,49 @@ def mlx_whisper_available() -> bool:
     return True
 
 
+# MLX keeps every freed GPU buffer for reuse, and by default may keep nearly all of the
+# Mac's memory. Decoding allocates a differently sized buffer per token, so almost nothing
+# is reused: ~25 sounds left 40+ GB parked. The limit bounds one long sound; the clear
+# after each sound returns the rest.
+_MLX_CACHE_LIMIT = 1 << 30
+_mlx_lock = threading.Lock()
+_mlx_active = 0
+
+
+@contextmanager
+def _mlx_session():
+    """Wrap one MLX transcription so its scratch memory goes back to the system after."""
+    global _mlx_active
+    import mlx.core as mx
+
+    with _mlx_lock:
+        _mlx_active += 1
+    try:
+        mx.set_cache_limit(_MLX_CACHE_LIMIT)
+        yield
+    finally:
+        with _mlx_lock:
+            _mlx_active -= 1
+        mx.clear_cache()
+
+
+def release_asr_memory() -> None:
+    """Free speech-model memory once transcription goes idle. The caller drops its own
+    transcriber first; mlx-whisper also parks its model in a class attribute, cleared here
+    unless another thread is transcribing. A no-op if MLX was never loaded."""
+    mx = sys.modules.get("mlx.core")
+    if mx is None:
+        return
+    with _mlx_lock:
+        if _mlx_active == 0:
+            # mlx_whisper exports a function named transcribe over the submodule, so go via sys.modules.
+            holder = getattr(sys.modules.get("mlx_whisper.transcribe"), "ModelHolder", None)
+            if holder is not None:
+                holder.model = None
+                holder.model_path = None
+    mx.clear_cache()
+
+
 def _mlx_model_repo(model: str) -> str:
     """Map a model name to an mlx-community HF repo. A value already containing '/'
     is treated as an explicit repo."""
@@ -214,7 +260,8 @@ def mlx_whisper_transcriber(config: LocalASRConfig | None = None) -> "Callable[[
             return {"text": "", "language": "", "model": cfg.model, "engine": "mlx-whisper"}
         import mlx_whisper
 
-        result = mlx_whisper.transcribe(str(audio_path), path_or_hf_repo=repo)
+        with _mlx_session():
+            result = mlx_whisper.transcribe(str(audio_path), path_or_hf_repo=repo)
         return {
             "text": str(result.get("text") or "").strip(),
             "language": str(result.get("language") or ""),
@@ -386,7 +433,8 @@ def qwen3_asr_transcriber(config: LocalASRConfig | None = None) -> "Callable[[Pa
         # Pre-decode to WAV — qwen3_asr_mlx's libsndfile loader can't read our .m4a audio.
         wav = _decode_to_wav16k(Path(audio_path))
         try:
-            result = model.transcribe(str(wav))
+            with _mlx_session():
+                result = model.transcribe(str(wav))
         finally:
             try:
                 wav.unlink()

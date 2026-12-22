@@ -342,7 +342,16 @@ class LibraryViewModel:
         library — the caller MUST have confirmed that, since it re-runs ASR on every sound.
         Returns {scanned, ok, empty, failed}."""
         ids = list(music_ids) if music_ids else None
-        return self._executor.submit(self._retranscribe, ids)
+
+        def _run() -> dict:
+            from sound_vault.workers.transcription import release_asr_memory
+
+            try:
+                return self._retranscribe(ids)
+            finally:
+                release_asr_memory()
+
+        return self._executor.submit(_run)
 
     def _retranscribe(self, music_ids) -> dict:
         from pathlib import Path as _Path

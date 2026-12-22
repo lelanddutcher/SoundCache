@@ -1623,6 +1623,10 @@ class _TranscriptionQueueWorker(QThread):
     current item). Net effect: a quit returns well within closeEvent's wait budget —
     no QThread left running at teardown."""
 
+    # Unload the speech model (~4 GB for Qwen3-ASR) after this long with nothing to do.
+    # Longer than the gap between throttled downloads, so an import doesn't reload it.
+    IDLE_RELEASE_SECONDS = 300.0
+
     transcribed = Signal(str)  # music_id that gained a transcript
     progress = Signal(int, int)  # done, enqueued
 
@@ -1656,12 +1660,20 @@ class _TranscriptionQueueWorker(QThread):
         transcriber = None
         built = False
         ok_count = 0
+        last_active = time.monotonic()
         write_event("gui.queue_worker_started")
         try:
             while not self.isInterruptionRequested():
                 try:
                     item = self._queue.get(timeout=0.4)
                 except queue.Empty:
+                    if built and time.monotonic() - last_active >= self.IDLE_RELEASE_SECONDS:
+                        from sound_vault.workers.transcription import release_asr_memory
+
+                        transcriber = None
+                        built = False
+                        release_asr_memory()
+                        write_event("gui.queue_worker_model_released")
                     continue
                 if item is None or self.isInterruptionRequested():
                     break
@@ -1694,6 +1706,7 @@ class _TranscriptionQueueWorker(QThread):
                 if done == 1 or done % 25 == 0:
                     write_event("gui.queue_transcribe_progress", done=str(done), enqueued=str(enqueued), transcribed=str(ok_count))
                 self.progress.emit(done, enqueued)
+                last_active = time.monotonic()
         except Exception as exc:  # noqa: BLE001 - a dying run() must surface, not vanish
             write_event("gui.queue_transcribe_worker_fatal", **exception_fields(exc))
 
@@ -2231,6 +2244,8 @@ class SoundVaultWindow(QMainWindow):
             parent=self,
         )
         self._poll_worker.pollFinished.connect(self._on_auto_poll_finished)
+        # Parented to the window, so without this every 60 s poll would leave a dead thread behind.
+        self._poll_worker.finished.connect(self._poll_worker.deleteLater)
         self._poll_worker.start()
 
     def _on_auto_poll_finished(self, items, error) -> None:
@@ -5841,6 +5856,7 @@ class SoundVaultWindow(QMainWindow):
             parent=self,
         )
         self._import_worker.importFinished.connect(self._on_import_finished)
+        self._import_worker.finished.connect(self._import_worker.deleteLater)
         # Pipeline: queue each downloaded sound for transcription the moment it lands,
         # so ASR runs concurrently with the (throttled) download loop.
         self._import_worker.itemIngested.connect(self._on_item_ingested)
@@ -5960,6 +5976,7 @@ class SoundVaultWindow(QMainWindow):
         self._transcribe_worker = _TranscriptionWorker(self.vm, targets, parent=self)
         self._transcribe_worker.progress.connect(self._on_transcription_progress)
         self._transcribe_worker.finished_ok.connect(self._on_transcription_finished)
+        self._transcribe_worker.finished.connect(self._transcribe_worker.deleteLater)
         self._transcribe_worker.start()
 
     def _on_transcription_progress(self, done: int, total: int) -> None:
@@ -6063,8 +6080,16 @@ class SoundVaultWindow(QMainWindow):
         worker = _AnalysisWorker(self.vm, targets, parent=self)
         worker.analyzed.connect(self._on_sound_analyzed)
         worker.progress.connect(self._on_analysis_progress)
+        worker.finished.connect(self._on_analysis_finished)  # drops our reference first
+        worker.finished.connect(worker.deleteLater)
         self._analysis_worker = worker
         worker.start()
+
+    def _on_analysis_finished(self) -> None:
+        # A new worker may have started before this queued signal arrived; keep that one.
+        worker = self._analysis_worker
+        if worker is not None and worker.isFinished():
+            self._analysis_worker = None
 
     def _on_sound_analyzed(self, music_id: str) -> None:
         """A re-analysis rewrites waveform.json at the same path, so drop the cached
@@ -7453,6 +7478,9 @@ def app_icon() -> QIcon:
 def run_desktop(vault_root: Path | None = None, pending_urls: list[str] | None = None) -> int:
     pending_urls = [u for u in (pending_urls or []) if u]
     app = QApplication.instance() or QApplication(sys.argv)
+    # Before any worker starts: transcription and waveforms run ffmpeg straight after launch,
+    # and a Finder/login launch has a bare PATH without the bundled tools.
+    ensure_media_tools_on_path()
     _load_brand_fonts()
     app.setApplicationName("Sound Cache")
     app.setApplicationDisplayName("Sound Cache")
