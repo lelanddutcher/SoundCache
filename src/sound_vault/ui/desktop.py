@@ -1208,7 +1208,7 @@ class SettingsDialog(QDialog):
         account_layout.addLayout(tiktok_row)
         account_layout.addSpacing(6)
         account_layout.addWidget(self.telemetry_checkbox)
-        telemetry_note = QLabel("Sends the sound ID, platform and title. No account information.")
+        telemetry_note = QLabel("Off unless you turn it on. Sends the sound ID, platform, title and artist. No account information.")
         telemetry_note.setObjectName("muted")
         telemetry_note.setContentsMargins(26, 0, 0, 0)  # under the checkbox label, not its box
         account_layout.addWidget(telemetry_note)
