@@ -18,7 +18,7 @@
 # chromium_headless_shell.
 #
 # WHICH build: not Playwright's. Playwright pins a Chromium revision that lags Chrome's
-# security releases (1.64.1 pins 156.0.8078.4, missing the late-October 2026 fixes). On
+# security releases (1.65.2 pins 159.0.8154.6). On
 # macOS that revision IS a "Google Chrome for Testing" build, so we put the current Chrome
 # for Testing STABLE build (pinned + sha256-verified in chrome-for-testing.json) at the
 # path Playwright launches: ms-playwright/chromium-<rev>/chrome-mac-arm64/...app.
