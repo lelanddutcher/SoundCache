@@ -403,14 +403,11 @@ def test_desktop_preserves_selection_scroll_and_sort_when_refreshing_library():
 def test_desktop_has_keyboard_shortcuts_for_editor_workflow():
     source = DESKTOP_SOURCE.read_text(encoding="utf-8")
 
-    assert "QShortcut" in source
+    assert "SingleKeys(self)" in source
     assert "QKeySequence" in source
     assert "setup_keyboard_shortcuts" in source
-    assert "QShortcut(QKeySequence.StandardKey.Find" in source
-    assert "QShortcut(QKeySequence.StandardKey.Copy" in source
-    assert "QShortcut(QKeySequence(Qt.Key.Key_Space)" in source
     assert "focus_search" in source
-    assert "clear_search" in source
+    assert "leave_search" in source
     assert "copy_selected_metadata" in source
     assert "play_selected_sound" in source
 

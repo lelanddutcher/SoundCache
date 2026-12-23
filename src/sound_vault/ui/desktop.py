@@ -51,7 +51,6 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
-    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -390,6 +389,7 @@ class LibraryDropButton(QPushButton):
         super().__init__(label, parent)
         self.target_id = target_id
         self.count_text = ""
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # these are rebuilt after no_click_focus ran
         self.setAcceptDrops(True)
 
     def set_count(self, count: int | None) -> None:
@@ -2151,6 +2151,7 @@ class SoundVaultWindow(QMainWindow):
         self.library_sort_order = Qt.SortOrder.DescendingOrder
         self.continuous_play_enabled = False
         self._index_future = None
+        self._qt_audio_failed: set[str] = set()
         self._song_worker: _SongLookupWorker | None = None
         self._index_timer = QTimer(self)
         self._index_timer.setInterval(150)
@@ -2907,9 +2908,6 @@ class SoundVaultWindow(QMainWindow):
             lambda point: self.open_library_context_menu(point, view=self.track_list)
         )
         self.track_list.doubleClicked.connect(lambda _index: self.play_selected_sound())
-        self.track_list.playRequested.connect(self.toggle_play_pause)
-        self.track_list.favoriteRequested.connect(self._favorite_current_track)
-        self.track_list.binRequested.connect(self._bin_menu_for_current_track)
         self.track_list.set_density(self.settings.library_density())
         self.library_stack = QStackedWidget()
         self.library_stack.addWidget(self.track_list)
@@ -3327,30 +3325,54 @@ class SoundVaultWindow(QMainWindow):
         return preview
 
     def setup_keyboard_shortcuts(self) -> None:
-        find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
-        find_shortcut.activated.connect(self.focus_search)
-        copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self)
-        copy_shortcut.activated.connect(self.copy_selected_metadata)
-        play_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        play_shortcut.activated.connect(self.play_selected_sound)
-        escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        escape_shortcut.activated.connect(self.clear_search)
-        # ⌘1–⌘5 jump between the main views (design board 4, "Keyboard").
-        for number, view_name in enumerate(("library", "inbox", "review", "dedupe", "worker"), start=1):
-            shortcut = QShortcut(QKeySequence(f"Ctrl+{number}"), self)
-            shortcut.activated.connect(lambda name=view_name: self.show_view(name))
-        detail_shortcut = QShortcut(QKeySequence("Ctrl+I"), self)
-        detail_shortcut.activated.connect(self.toggle_detail_pane)
+        """Single keys only. Shortcuts with ⌘ belong to the menu bar: Qt runs neither of
+        two actions with the same keys, so a second registration here would break both."""
+        from sound_vault.ui.shortcuts import SingleKeys, no_click_focus
+
+        self._single_keys = SingleKeys(self)
+        no_click_focus(self)
+        self.search_box.returnPressed.connect(self.focus_sounds)
+
+    def show_shortcuts(self) -> None:
+        from sound_vault.ui.shortcuts import ShortcutsDialog
+
+        ShortcutsDialog(self).exec()
 
     def focus_search(self) -> None:
+        self.show_view("library")
         self.search_box.setFocus()
         self.search_box.selectAll()
-        self.statusBar().showMessage("Search focused", 1500)
 
-    def clear_search(self) -> None:
+    def focus_sounds(self) -> None:
+        """Give the keyboard to the list of sounds, so that the arrow keys work at once."""
+        if self.stack.currentWidget() is self.library_view:
+            self._library_view().setFocus()
+
+    def leave_search(self) -> None:
+        """Esc: leave the text field, and clear the search if there is one."""
+        self.focus_sounds()
         if self.search_box.text():
             self.search_box.clear()
-            self.statusBar().showMessage("Search cleared", 1500)
+
+    def play_or_pause(self) -> None:
+        """Space: the selected sound plays, or pauses if it is the one playing."""
+        if self.current_preview_record is None:
+            self.toggle_play_pause()
+        else:
+            self.play_selected_sound()
+
+    def play_from_start(self) -> None:
+        self.play_selected_sound(start_fraction=0.0)
+
+    def seek_back(self) -> None:
+        self._seek_by(-5000)
+
+    def seek_forward(self) -> None:
+        self._seek_by(5000)
+
+    def _seek_by(self, step_ms: int) -> None:
+        if self.progress_slider.maximum() > 0:
+            self.seek_playback(min(self.progress_slider.maximum(), max(0, self.progress_slider.value() + step_ms)))
 
     def reset_library_filters(self) -> None:
         self.active_library_filter = "all"
@@ -3480,7 +3502,9 @@ class SoundVaultWindow(QMainWindow):
         return self.external_audio_process is not None and self.external_audio_process.poll() is None
 
     def _should_use_external_audio(self, target: Path | str) -> bool:
-        if not isinstance(target, Path):
+        """The macOS command-line players are for files that Qt's player could not play. They
+        cannot pause, and only one of them can seek."""
+        if not isinstance(target, Path) or str(target) not in self._qt_audio_failed:
             return False
         if _env_flag("SOUND_VAULT_DISABLE_AFPLAY"):
             return False
@@ -3919,6 +3943,7 @@ class SoundVaultWindow(QMainWindow):
             # Surface transcripts that finished while the library tab was hidden.
             self._library_needs_transcript_refresh = False
             self.refresh_table()
+        self.focus_sounds()
 
     def choose_vault(self) -> None:
         self.open_vault()
@@ -4047,7 +4072,16 @@ class SoundVaultWindow(QMainWindow):
         self._add_action(edit_menu, "Paste", lambda: self._edit_route("paste"), "Ctrl+V")
         self._add_action(edit_menu, "Select All", lambda: self._edit_route("selectAll"), "Ctrl+A")
         edit_menu.addSeparator()
-        self._add_action(edit_menu, "Find / Search", self.focus_search, "Ctrl+F")
+        self._add_action(edit_menu, "Search", self.focus_search, "Ctrl+F")
+
+        sound_menu = bar.addMenu("&Sound")
+        self._add_action(sound_menu, "Next Sound", self.select_next_sound, "Ctrl+Right")
+        self._add_action(sound_menu, "Previous Sound", self.select_previous_sound, "Ctrl+Left")
+        self._add_action(sound_menu, "Keep Playing", lambda: self.continuous_play_button.click(), "Ctrl+Shift+K")
+        sound_menu.addSeparator()
+        self._add_action(sound_menu, "Copy Link", self.copy_selected_canonical_url, "Ctrl+Shift+C")
+        self._add_action(sound_menu, "Open Where It Came From", self.open_selected_tiktok_sound, "Ctrl+Return")
+        self._add_action(sound_menu, "Show in Finder", self.open_selected_folder, "Ctrl+Shift+F")
 
         view_menu = bar.addMenu("&View")
         self._add_action(view_menu, "Library", lambda: self.show_view("library"), "Ctrl+1")
@@ -4055,6 +4089,7 @@ class SoundVaultWindow(QMainWindow):
         self._add_action(view_menu, "Review Queues", lambda: self.show_view("review"), "Ctrl+3")
         self._add_action(view_menu, "Duplicate Review", lambda: self.show_view("dedupe"), "Ctrl+4")
         self._add_action(view_menu, "Worker Status", lambda: self.show_view("worker"), "Ctrl+5")
+        self._add_action(view_menu, "Show or Hide Details", self.toggle_detail_pane, "Ctrl+I")
         view_menu.addSeparator()
         filter_menu = view_menu.addMenu("Filter Library")
         for label, value in (
@@ -4083,6 +4118,7 @@ class SoundVaultWindow(QMainWindow):
         self._add_action(vault_menu, "Setup Wizard…", self.run_onboarding)
 
         help_menu = bar.addMenu("&Help")
+        self._add_action(help_menu, "Keyboard Shortcuts…", self.show_shortcuts, "Ctrl+/")
         self._add_action(help_menu, "Check for Updates…", lambda: self._check_for_updates(manual=True))
         self._add_action(help_menu, "Welcome / Setup Wizard…", self.run_onboarding)
         self._add_action(help_menu, "Open App Data Folder", self.open_data_folder)
@@ -4175,6 +4211,9 @@ class SoundVaultWindow(QMainWindow):
         """Route standard Edit actions to the focused widget (text fields, notes,
         table) — the same widgets handle these natively, so the menu just exposes them."""
         widget = QApplication.focusWidget()
+        if method == "copy" and not hasattr(widget, "textCursor") and not hasattr(widget, "selectedText"):
+            self.copy_selected_metadata()  # no text field: copy the selected sound's details
+            return
         handler = getattr(widget, method, None)
         if callable(handler):
             handler()
@@ -5615,6 +5654,8 @@ class SoundVaultWindow(QMainWindow):
             return
         if self.audio_player.source() != source:
             self.audio_player.setSource(source)
+        elif start_fraction == 0:
+            self.audio_player.setPosition(0)
         if start_fraction:
             duration = self.audio_player.duration()
             if duration > 0:
@@ -5705,6 +5746,13 @@ class SoundVaultWindow(QMainWindow):
         detail = error_string or player_error or "unknown media error"
         self.playback_status.setText(f"Playback error: {detail}")
         self._sync_transport(False)
+        record = self.current_preview_record
+        target = self.vm.play_target_for(record) if record is not None else None
+        if isinstance(target, Path) and str(target) not in self._qt_audio_failed:
+            write_event("gui.qt_audio_failed", target=str(target), error=detail)
+            self._qt_audio_failed.add(str(target))
+            if self._should_use_external_audio(target):
+                self.play_selected_sound()
 
     @staticmethod
     def _format_usage_count(value: int | None) -> str:
@@ -7043,6 +7091,8 @@ QMainWindow, QWidget {
 /* Title typography */
 #vaultPath { font-size: 12px; color: #c5b3e6; background: transparent; }
 #title { font-family: "Unbounded", "Quicksand", sans-serif; font-size: 22px; font-weight: 700; color: #fbedff; letter-spacing: -0.01em; background: transparent; }
+#shortcutGroup { color: #66ecff; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; background: transparent; }
+#keyCap { background: #1d1042; border: 1px solid #3a2470; border-radius: 6px; padding: 3px 8px; min-width: 34px; font-size: 12px; font-weight: 600; color: #fbedff; }
 #sectionTitle { font-family: "Quicksand", sans-serif; font-size: 14px; font-weight: 600; color: #fbedff; background: transparent; }
 #previewTitle { font-family: "Quicksand", sans-serif; font-size: 20px; font-weight: 700; color: #fbedff; background: transparent; }
 #previewArtist { font-family: "Quicksand", sans-serif; font-size: 13px; color: #c5b3e6; background: transparent; }

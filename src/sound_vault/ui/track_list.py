@@ -771,10 +771,6 @@ class TrackRowDelegate(QStyledItemDelegate):
 class TrackListView(QListView):
     """List view over the library model; shares the table's selection model."""
 
-    playRequested = Signal()
-    favoriteRequested = Signal()
-    binRequested = Signal()
-
     def __init__(self, delegate: TrackRowDelegate, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("trackList")
@@ -803,22 +799,6 @@ class TrackListView(QListView):
         self.row_delegate().density = density if density in ROW_HEIGHT else "comfortable"
         self.scheduleDelayedItemsLayout()
         self.viewport().update()
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt override
-        key = event.key()
-        if key == Qt.Key.Key_Space and not event.modifiers():
-            self.playRequested.emit()
-            return
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.playRequested.emit()
-            return
-        if key == Qt.Key.Key_F and not event.modifiers():
-            self.favoriteRequested.emit()
-            return
-        if key == Qt.Key.Key_B and not event.modifiers():
-            self.binRequested.emit()
-            return
-        super().keyPressEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)

@@ -43,9 +43,9 @@ def _menus(window) -> dict[str, list[str]]:
 def test_menu_bar_has_expected_menus(app, tmp_path):
     window = SoundVaultWindow(vault_root=tmp_path / "vault")
     menus = _menus(window)
-    assert set(menus) == {"&File", "&Edit", "&View", "&Vault", "&Help"}
+    assert set(menus) == {"&File", "&Edit", "&Sound", "&View", "&Vault", "&Help"}
     assert "New Vault…" in menus["&File"] and "Open Vault…" in menus["&File"]
-    assert "Copy" in menus["&Edit"] and "Find / Search" in menus["&Edit"]
+    assert "Copy" in menus["&Edit"] and "Search" in menus["&Edit"]
     assert "Library" in menus["&View"] and "Rebuild Index" in menus["&View"]
     assert "Connect TikTok…" in menus["&Vault"] and "Setup Wizard…" in menus["&Vault"]
     window.close()

@@ -13,7 +13,6 @@ pytest.importorskip("PySide6")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
 
-from fixture_vault import FIXTURE_NOW, build_fixture_vault  # noqa: E402
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
@@ -117,37 +116,6 @@ def test_columns_drop_out_in_the_documented_order():
 
 
 # ---------------------------------------------------------------- window
-@pytest.fixture
-def quiet_env(monkeypatch):
-    for flag in (
-        "SOUND_VAULT_DISABLE_AUTO_INDEX",
-        "SOUND_VAULT_DISABLE_RELAY_POLL",
-        "SOUND_VAULT_DISABLE_ONBOARDING",
-        "SOUND_VAULT_DISABLE_TIKTOK_PROMPT",
-        "SOUND_VAULT_DISABLE_ANALYSIS",
-        "SOUND_VAULT_DISABLE_AUDIO",
-    ):
-        monkeypatch.setenv(flag, "1")
-
-
-@pytest.fixture
-def window(tmp_path, quiet_env):
-    from sound_vault.ui.desktop import SoundVaultWindow
-
-    app = _app()
-    build_fixture_vault(tmp_path / "vault", count=24)
-    w = SoundVaultWindow(vault_root=tmp_path / "vault")
-    w.track_delegate.now = lambda: FIXTURE_NOW
-    w.resize(1440, 900)
-    w.show()
-    app.processEvents()
-    w.vm.rebuild_index()
-    w.refresh_table()
-    app.processEvents()
-    yield w
-    w.close()
-
-
 def _click(view, index, x_offset_from_right=None, at=None):
     rect = view.visualRect(index)
     pos = at if at is not None else QPoint(rect.right() - x_offset_from_right, rect.center().y())
@@ -198,20 +166,6 @@ def test_row_buttons_route_to_the_right_actions(window, monkeypatch):
     _click(view, index, at=lay.actions["favorite"].center())
     _click(view, index, at=lay.actions["link"].center())
     assert calls == [("play", record.music_id), ("fav", record.music_id), ("link", record.music_id)]
-
-
-def test_keyboard_favorite_and_play(window, monkeypatch):
-    calls = []
-    # Space is the window-wide play shortcut; it plays the selected sound.
-    monkeypatch.setattr(window, "play_selected_sound", lambda: calls.append("play"))
-    monkeypatch.setattr(window, "toggle_play_pause", lambda: calls.append("play"))
-    monkeypatch.setattr(window, "toggle_favorite_by_id", lambda mid: calls.append(("fav", mid)))
-    from PySide6.QtGui import QKeyEvent
-
-    window.track_list.setFocus()
-    for key in (Qt.Key.Key_F, Qt.Key.Key_Space):
-        QApplication.sendEvent(window.track_list, QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
-    assert calls[0][0] == "fav" and calls[1] == "play"
 
 
 def test_bpm_and_vocals_filters_and_bpm_sort(window):
@@ -267,21 +221,6 @@ def test_density_switch_changes_row_height(window):
     window.set_library_density("comfortable")
     QApplication.processEvents()
     assert window.track_list.visualRect(model.index(0, 2)).height() == 76
-
-
-def test_view_shortcuts_and_detail_toggle(window):
-    # Offscreen windows never get keyboard focus, so trigger each shortcut directly
-    # (found by its key sequence, which is what the user presses).
-    from PySide6.QtGui import QKeySequence, QShortcut
-
-    shortcuts = {sc.key().toString(): sc for sc in window.findChildren(QShortcut)}
-    for keys, view in (("Ctrl+2", window.inbox_view), ("Ctrl+5", window.worker_view), ("Ctrl+1", window.library_view)):
-        shortcuts[QKeySequence(keys).toString()].activated.emit()
-        assert window.stack.currentWidget() is view, keys
-    assert QKeySequence("Ctrl+I").toString() in shortcuts
-    visible = window.preview_panel.isVisible()
-    window.toggle_detail_pane()
-    assert window.preview_panel.isVisible() is (not visible)
 
 
 def test_accessible_text_names_each_row(window):
