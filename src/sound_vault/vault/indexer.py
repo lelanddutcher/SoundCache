@@ -187,6 +187,7 @@ class SoundRecord(_PackedFields):
 
     @property
     def search_text(self) -> str:
+        post, sound = (_dict_at(self.raw, key) for key in ("post", "native_sound"))
         return " ".join(
             part
             for part in [
@@ -209,9 +210,16 @@ class SoundRecord(_PackedFields):
                 *self.tags,
                 *self.hashtags,
                 *(f"#{tag}" for tag in self.hashtags),
+                *(str(post.get(key) or "") for key in ("caption", "author_name", "author_handle")),
+                *(str(sound.get(key) or "") for key in ("title", "artist")),
             ]
             if part
         ).lower()
+
+
+def _dict_at(data: Any, key: str) -> dict[str, Any]:
+    value = data.get(key) if isinstance(data, dict) else None
+    return value if isinstance(value, dict) else {}
 
 
 _PLAYABLE_KEY = re.compile(r'"(?:preview_url|audio_url|media_url|audio|preview|preview_audio|m4a|file)":')
@@ -335,8 +343,7 @@ def _normalize_tags(value: Any) -> tuple[str, ...]:
 
 def _record_hashtags(data: dict[str, Any], videos: tuple[AssociatedVideo, ...]) -> tuple[str, ...]:
     tags: list[str] = []
-    for key in ("hashtags", "associated_video_hashtags"):
-        value = data.get(key)
+    for value in (data.get("hashtags"), _dict_at(data, "post").get("hashtags"), data.get("associated_video_hashtags")):
         if isinstance(value, str):
             tags.append(value)
         elif isinstance(value, (list, tuple)):

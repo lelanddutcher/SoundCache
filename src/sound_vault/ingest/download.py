@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from sound_vault.ingest.source_info import from_ytdlp
 from sound_vault.vault.metadata_io import read_json_lenient
 from pathlib import Path
 import shutil
@@ -51,12 +52,15 @@ def _clean_info(info: dict | None) -> dict:
         ),
         "artist": info.get("artist") or info.get("creator") or "",
         "track": info.get("track") or "",
+        "album": info.get("album") or "",
+        "extractor": info.get("extractor_key") or "",
         "duration": info.get("duration"),
         "ext": info.get("ext"),
         "webpage_url": info.get("webpage_url") or info.get("original_url") or "",
         "thumbnail": info.get("thumbnail") or "",
         "view_count": info.get("view_count"),
         "like_count": info.get("like_count"),
+        **from_ytdlp(info),
     }
 
 

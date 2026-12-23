@@ -21,6 +21,7 @@ from sound_vault.ingest.package import PackagedSound, Tagger, ffmpeg_embed_tags,
 from sound_vault.ingest.resolve import ResolvedSource, resolve
 from sound_vault.ingest.shortcut_inbox import ShortcutInboxItem, ShortcutInboxStore
 from sound_vault.ingest.song import song_fields
+from sound_vault.ingest.source_info import combine, page_info, sound_name
 from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
 
 ResolveSource = Callable[[str], ResolvedSource]
@@ -271,15 +272,21 @@ class IngestService:
         # video caption/uploader so the catalog entry reflects the sound.
         track = str(info.get("track") or "").strip()
         track_artist = str(info.get("artist") or "").strip()
+        name, maker = ("", "") if resolved.platform == "tiktok" else sound_name(
+            info, site=info.get("extractor") or resolved.platform
+        )
         if resolved.platform == "tiktok" and resolved.kind == "music":
             # A real slug (from a direct /music/<name>-<id> share) is a good title;
             # otherwise use what the capture/oEmbed actually scraped.
             title = slug_title or download_title or "Unknown"
+        elif name:
+            title, artist = name, maker or artist
         elif track:
             title = track
             artist = track_artist or artist
         else:
             title = download_title or slug_title or "Unknown"
+            artist = maker or artist
         return title, artist
 
     def ingest_url(
@@ -373,8 +380,8 @@ class IngestService:
     def _enrich_and_package(self, resolved, download, music_id: str, url: str, note: str, source: str, work: Path):
         """Enrich the download's metadata (oEmbed / provider / artwork), then package it
         into the vault. Raises if the audio can't be packaged (e.g. ffmpeg can't tag it)."""
-        title, artist = self._title_artist(resolved, download.info)
-        info = {**download.info, "_method": download.method}
+        info = {**combine(download.info, page_info(resolved.final_url or url)), "_method": download.method}
+        title, artist = self._title_artist(resolved, info)
         # Fill a still-thin title/author via oEmbed (capture sidecar wins when present).
         if resolved.platform == "tiktok" and (title in ("", "Unknown") or not artist):
             extra = self._enrich_via_oembed(resolved.canonical_url or url)
@@ -387,16 +394,20 @@ class IngestService:
         # Platform-agnostic enrichment from yt-dlp's own metadata when the scrape didn't supply it.
         if not info.get("source_provider") and resolved.platform not in ("", "unknown"):
             info["source_provider"] = resolved.platform
-        if info.get("usage_count") is None:
-            count = info.get("view_count") or info.get("like_count")
-            if count is not None:
-                info["usage_count"] = count
+        if resolved.platform != "tiktok":
+            info["artist"] = artist  # the library shows source_artist
         if not info.get("cover_path") and info.get("thumbnail"):
             thumb = self._download_thumbnail(str(info["thumbnail"]), work, music_id)
             if thumb is not None:
                 info["cover_path"] = str(thumb)
         if info.get("spotify_url"):
             info.update(song_fields(info))
+        if resolved.platform == "tiktok" and resolved.kind == "music":
+            info["native_sound"] = {
+                "title": title, "artist": artist, "url": resolved.canonical_url or "",
+                "is_original": info["native_sound"].get("is_original")
+                if info.get("sound_is_original") is None else info["sound_is_original"],
+            }
         return package_sound(
             vault_root=self.vault_root,
             music_id=music_id,
@@ -495,6 +506,8 @@ class IngestService:
             except (TypeError, ValueError):
                 pass
 
+        self._merge_source_info(metadata, enriched, filled)
+
         provider = str(enriched.get("source_provider") or "").strip()
         if provider and not metadata.get("source_provider"):
             metadata["source_provider"] = provider
@@ -554,6 +567,23 @@ class IngestService:
             except Exception:  # noqa: BLE001 - re-index failure shouldn't lose the metadata write
                 pass
         return {"status": "enriched", "music_id": music_id, "filled": filled}
+
+    @staticmethod
+    def _merge_source_info(metadata: dict, enriched: dict, filled: list[str]) -> None:
+        """Newer facts about the post and the platform's sound win; unknown ones change nothing."""
+        merged = combine(metadata, {key: enriched.get(key) for key in ("post", "native_sound")})
+        for key, label in (("post", "post"), ("native_sound", "platform sound")):
+            if merged[key] and merged[key] != metadata.get(key):
+                metadata[key] = merged[key]
+                filled.append(label)
+        # "Video by <handle>" was the only name an Instagram sound could get before.
+        handle = (metadata.get("post") or {}).get("author_handle")
+        if handle and metadata.get("tiktok_visible_title") == f"Video by {handle}":
+            title, artist = sound_name(metadata, site=str(metadata.get("platform") or ""))
+            if title:
+                metadata["tiktok_visible_title"] = title
+                metadata["tiktok_author_or_copyright"] = metadata["source_artist"] = artist
+                filled.append("title")
 
     @staticmethod
     def _existing_audio(folder: Path) -> Path | None:

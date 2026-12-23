@@ -343,7 +343,10 @@ class LibraryViewModel:
         return self._executor.submit(package_imported_sounds, input_path, self.vault_root)
 
     def sounds_needing_enrichment(self, *, limit: int = 500):
-        """Indexed sounds with a TikTok URL but missing artist, artwork, or popularity."""
+        """Indexed sounds with a link but missing artist, artwork, or popularity. Sites other than
+        TikTok rarely say how many videos use a sound, so there the post's details count instead."""
+        from sound_vault.ingest.resolve import classify_platform
+
         out = []
         for r in self.db.search("", limit=10000):
             if not (getattr(r, "canonical_url", "") or "").strip():
@@ -354,7 +357,11 @@ class LibraryViewModel:
             thin = (
                 (r.artist or "").strip() in ("", "Unknown")
                 or r.artwork_path is None
-                or r.usage_count is None
+                or (
+                    r.usage_count is None
+                    if classify_platform(r.canonical_url) in ("tiktok", "unknown")
+                    else not r.raw.get("post")
+                )
                 or ((getattr(r, "transcript_text", "") or "").strip() == "" and has_audio)
             )
             if thin:
@@ -491,6 +498,8 @@ class LibraryViewModel:
         import tempfile
 
         from sound_vault.ingest.factory import build_ingest_service
+        from sound_vault.ingest.resolve import classify_platform
+        from sound_vault.ingest.source_info import fetch_source_info
         from sound_vault.workers.oembed import fetch_sound_metadata
 
         # A question about named sounds must not load the speech model.
@@ -506,8 +515,14 @@ class LibraryViewModel:
         for record in targets:
             try:
                 with tempfile.TemporaryDirectory(prefix="sc-reenrich-") as td:
-                    def fetch_meta(url, _td=td, _mid=record.music_id):
+                    def fetch_meta(url, _td=td, _mid=record.music_id, _has_cover=record.artwork_path is not None):
                         merged: dict[str, Any] = {}
+                        if classify_platform(url) not in ("tiktok", "unknown"):
+                            merged = fetch_source_info(url)
+                            merged["author"] = merged["post"].get("author_name") or ""
+                            if merged.get("thumbnail") and not _has_cover:
+                                merged["cover_path"] = service._download_thumbnail(merged["thumbnail"], Path(_td), _mid)
+                            return merged
                         cap = getattr(downloader, "capture_metadata_only", None)
                         if cap is not None and url:
                             info = cap(url, dest_dir=Path(_td), music_id=_mid, should_stop=should_stop)
@@ -519,6 +534,11 @@ class LibraryViewModel:
                                 "cover_path": info.get("cover_path") or "",
                                 "source_provider": info.get("source_provider") or "",
                             }
+                            if info.get("title") and "/music/" in url:
+                                merged["native_sound"] = {
+                                    "title": info["title"], "artist": author, "url": url,
+                                    "is_original": info.get("sound_is_original"),
+                                }
                             if info.get("is_commercial") is not None:  # TikTok's own record arrived, so "no song" is an answer too
                                 merged |= {k: info.get(k) for k in ("spotify_url", "album", "is_commercial")}
                         if not merged.get("author") or not merged.get("title"):
