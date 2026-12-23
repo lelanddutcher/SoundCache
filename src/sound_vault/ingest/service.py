@@ -22,7 +22,7 @@ from sound_vault.ingest.resolve import ResolvedSource, resolve
 from sound_vault.ingest.shortcut_inbox import ShortcutInboxItem, ShortcutInboxStore
 from sound_vault.ingest.song import song_fields
 from sound_vault.ingest.source_info import combine, page_info, sound_name
-from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
+from sound_vault.vault.metadata_io import read_json_lenient, update_json
 
 ResolveSource = Callable[[str], ResolvedSource]
 IndexUpdater = Callable[[PackagedSound], None]
@@ -454,37 +454,8 @@ class IngestService:
             raise RuntimeError(f"primary file unusable ({pkg_exc}); Playwright fallback failed: {fb_download.error}")
         return self._enrich_and_package(resolved, fb_download, music_id, url, note, source, work)
 
-    def reenrich_existing(
-        self,
-        *,
-        folder: Path,
-        music_id: str,
-        canonical_url: str,
-        fetch_meta: "Callable[[str], dict]",
-    ) -> dict:
-        """Refresh metadata for an already-packaged sound IN PLACE.
-
-        ``fetch_meta(canonical_url)`` returns enriched fields (title / author /
-        usage_count / cover_path / source_provider). Only fills gaps — never
-        overwrites a non-empty value — and never re-downloads or touches the
-        existing audio. Updates metadata.json + cover artwork and re-indexes.
-        Returns a small summary dict ({status, filled:[...]}).
-        """
-        folder = Path(folder)
-        meta_path = folder / "metadata.json"
-        if not meta_path.exists():
-            return {"status": "skipped", "music_id": music_id, "reason": "no metadata.json"}
-        # Everything slow comes before the read, so that a note saved meanwhile is not
-        # overwritten with the older file.
-        enriched = fetch_meta(canonical_url) or {}
-        song = song_fields(enriched) if enriched.get("spotify_url") else {}
-        try:
-            metadata = read_json_lenient(meta_path)
-        except (OSError, json.JSONDecodeError) as exc:
-            return {"status": "failed", "music_id": music_id, "reason": f"unreadable metadata: {exc}"}
-
-        filled: list[str] = []
-
+    def _fill_gaps(self, folder: Path, metadata: dict, enriched: dict, song: dict, filled: list[str]) -> None:
+        """Put what the source said into ``metadata`` where it has nothing yet."""
         author = str(enriched.get("author") or enriched.get("author_name") or "").strip()
         if author and str(metadata.get("tiktok_author_or_copyright") or "").strip() in ("", "Unknown"):
             metadata["tiktok_author_or_copyright"] = author
@@ -537,12 +508,40 @@ class IngestService:
             elif not metadata.get("song_checked_at"):
                 filled.append("song check")
             metadata["song_checked_at"] = self._now()
-
-        # Persist the metadata-gap fills first (transcription re-reads this file).
         if filled:
             # Not packaged_at: the library lists the newest first by it, and this sound is not new.
             metadata["enriched_at"] = self._now()
-            atomic_write_json(meta_path, metadata)
+
+    def reenrich_existing(
+        self,
+        *,
+        folder: Path,
+        music_id: str,
+        canonical_url: str,
+        fetch_meta: "Callable[[str], dict]",
+    ) -> dict:
+        """Refresh metadata for an already-packaged sound IN PLACE.
+
+        ``fetch_meta(canonical_url)`` returns enriched fields (title / author /
+        usage_count / cover_path / source_provider). Only fills gaps — never
+        overwrites a non-empty value — and never re-downloads or touches the
+        existing audio. Updates metadata.json + cover artwork and re-indexes.
+        Returns a small summary dict ({status, filled:[...]}).
+        """
+        folder = Path(folder)
+        meta_path = folder / "metadata.json"
+        if not meta_path.exists():
+            return {"status": "skipped", "music_id": music_id, "reason": "no metadata.json"}
+        # Everything slow comes before the read, so that a note saved meanwhile is not
+        # overwritten with the older file.
+        enriched = fetch_meta(canonical_url) or {}
+        song = song_fields(enriched) if enriched.get("spotify_url") else {}
+        filled: list[str] = []
+        try:
+            with update_json(meta_path) as metadata:
+                self._fill_gaps(folder, metadata, enriched, song, filled)
+        except (OSError, ValueError) as exc:
+            return {"status": "failed", "music_id": music_id, "reason": f"unreadable metadata: {exc}"}
 
         # Transcript is its own gap: transcribe existing audio in place if missing.
         audio = self._existing_audio(folder)

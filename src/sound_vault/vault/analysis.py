@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
-from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
+from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient, update_json
 from sound_vault.vault.waveform_io import load_peaks as load_peaks  # re-exported
 
 # 2 added "levels". Sounds analysed at version 1 are re-analysed in the background.
@@ -205,16 +205,16 @@ def analyze_sound_folder(folder: Path, audio_path: Path, *, force: bool = False)
         waveform_path,
         {"version": ANALYSIS_VERSION, "peaks": result.peaks, "levels": result.levels, "duration": result.duration},
     )
-    paths = dict(metadata.get("paths") if isinstance(metadata.get("paths"), dict) else {})
-    paths["waveform"] = str(waveform_path)
-    metadata["paths"] = paths
-    metadata["bpm"] = result.bpm
-    metadata["bpm_confidence"] = result.bpm_confidence
-    if not metadata.get("duration_seconds") and result.duration:
-        metadata["duration_seconds"] = result.duration
-    metadata["analysis"] = {
-        "version": ANALYSIS_VERSION,
-        "analyzed_at": datetime.now(UTC).isoformat(timespec="seconds"),
-    }
-    atomic_write_json(metadata_path, metadata)
+    with update_json(metadata_path) as metadata:
+        paths = dict(metadata.get("paths") if isinstance(metadata.get("paths"), dict) else {})
+        paths["waveform"] = str(waveform_path)
+        metadata["paths"] = paths
+        metadata["bpm"] = result.bpm
+        metadata["bpm_confidence"] = result.bpm_confidence
+        if not metadata.get("duration_seconds") and result.duration:
+            metadata["duration_seconds"] = result.duration
+        metadata["analysis"] = {
+            "version": ANALYSIS_VERSION,
+            "analyzed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
     return result
