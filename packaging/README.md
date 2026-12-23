@@ -119,11 +119,18 @@ chmod +x "dist/Sound Cache.app/Contents/Frameworks/bin/"*   # datas drops the +x
 packaging/check_vendor.sh                                    # refuses stale binaries
 # 3. bundle the pinned, verified Chrome for Testing:
 packaging/add_browser.sh "dist/Sound Cache.app"
-# 4. sign + notarize the app, then wrap it in a notarized DMG:
+# 4. build the song helper (native/songid, ShazamKit) into Contents/Helpers:
+packaging/build_songid.sh "dist/Sound Cache.app"
+# 5. sign + notarize the app, then wrap it in a notarized DMG:
 packaging/sign_and_notarize.sh "dist/Sound Cache.app"
 packaging/make_dmg.sh "dist/Sound Cache.app" 0.5.0
-# 5. gh release create v0.5.0 dist/SoundCache-0.5.0-arm64.dmg ...
+# 6. gh release create v0.5.0 dist/SoundCache-0.5.0-arm64.dmg ...
 ```
+
+The song helper has its own App ID, `com.soundcache.soundcache`, with the ShazamKit service
+turned on. Apple refuses any other App ID (error `ShazamCore 102`), so a fork needs its own.
+Sound prints and the duplicates check work with any signature. For development, run
+`packaging/build_songid.sh` without an argument: the app finds the helper in `build/songid`.
 
 ## Bundled third-party binaries & licenses
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable
 
 from collections import deque
+from operator import attrgetter
 from pathlib import Path
 import getpass
 import json
@@ -10,12 +11,15 @@ import os
 import platform
 import queue
 import random
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from PySide6.QtCore import (
@@ -48,7 +52,6 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
-    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -90,7 +93,7 @@ from PySide6.QtWidgets import (
 )
 
 from sound_vault.diagnostics import exception_fields, write_event
-from sound_vault.ingest import shortcut_builder, tiktok_auth
+from sound_vault.ingest import shortcut_builder, tiktok_auth, youtube_auth
 from sound_vault.ingest.errors import humanize_failure
 from sound_vault.ingest.factory import ensure_media_tools_on_path
 from sound_vault.net import ssl_context
@@ -101,9 +104,12 @@ from sound_vault.settings import (
     normalize_relay_base_url,
 )
 from sound_vault.telemetry.reporter import SaveEventReporter
+from sound_vault.ui.duplicates import DuplicatesPage, best_copy
+from sound_vault.ui.song_card import MAX_RELATED, SongCard, SongView, song_view
 from sound_vault.ui.track_list import (
     ART_RADIUS,
     CYAN,
+    BackgroundLoader,
     MUTED,
     SURFACE_INSET,
     SURFACE_RADIUS,
@@ -116,7 +122,9 @@ from sound_vault.ui.track_list import (
     TrackRowDelegate,
     WaveformBar,
     accessible_row_text,
+    format_uses,
     paint_rounded_art,
+    short_date,
     user_tags,
 )
 from sound_vault.ui.table_items import _QUEUE_LABELS, _SOURCE_LABELS, _friendly_time, _SortableItem
@@ -236,6 +244,13 @@ class LibraryTableModel(QAbstractTableModel):
                 idx = self.index(row, FAVORITE_COL)
                 self.dataChanged.emit(idx, idx, [FAVORITE_ROLE])
                 break
+
+    def set_record(self, record) -> None:
+        """Show the new state of one sound, in the place where it is."""
+        row = self.row_of(record.music_id)
+        if row >= 0:
+            self._rows[row] = record
+            self.dataChanged.emit(self.index(row, 0), self.index(row, self.columnCount() - 1))
 
     def row_of(self, music_id: str) -> int:
         """Row of ``music_id`` in the current rows, or -1 (O(1))."""
@@ -387,6 +402,7 @@ class LibraryDropButton(QPushButton):
         super().__init__(label, parent)
         self.target_id = target_id
         self.count_text = ""
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)  # these are rebuilt after no_click_focus ran
         self.setAcceptDrops(True)
 
     def set_count(self, count: int | None) -> None:
@@ -739,8 +755,9 @@ class TikTokStatusBadge(QFrame):
 
     clicked = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, name: str = "TikTok") -> None:
         super().__init__(parent)
+        self._name = name
         self.setObjectName("pairingCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         lay = QHBoxLayout(self)
@@ -763,10 +780,10 @@ class TikTokStatusBadge(QFrame):
         lay.addLayout(col, 1)
         lay.addWidget(self._check, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    def set_status(self, status: "tiktok_auth.TikTokAuthStatus") -> None:
+    def set_status(self, status: "tiktok_auth.SessionStatus") -> None:
         self._check.setVisible(status.connected)
         if status.connected:
-            self._title.setText("TikTok connected")
+            self._title.setText(f"{self._name} connected")
             if status.days_left is not None and status.expiring_soon:
                 self._sub.setText(f"session expires in {status.days_left}d — tap to renew")
             elif status.days_left is not None:
@@ -775,8 +792,8 @@ class TikTokStatusBadge(QFrame):
                 self._sub.setText("ready to grab sounds")
             self._icon.set_color(CYAN)
         else:
-            self._title.setText("Connect TikTok")
-            self._sub.setText("tap to sign in")
+            self._title.setText(f"Connect {self._name}" if self._name == "TikTok" else f"{self._name} not connected")
+            self._sub.setText("tap to sign in" if self._name == "TikTok" else "only needed when YouTube asks for a login")
             self._icon.set_color(MUTED)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override
@@ -785,55 +802,72 @@ class TikTokStatusBadge(QFrame):
         super().mousePressEvent(event)
 
 
-class _TikTokLoginWorker(QThread):
-    """Runs the interactive (headed) TikTok login off the UI thread; the user
-    signs in on TikTok's own page in the window it opens."""
+class _LoginWorker(QThread):
+    """Runs the login of one site off the UI thread; the user signs in on the site's own page
+    in the window it opens."""
 
     loginFinished = Signal(bool, str)  # (connected, message)
     progress = Signal(str)             # status text while preparing (e.g. browser download)
+
+    def __init__(self, auth, name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.auth, self.name = auth, name
+        self._process: subprocess.Popen[str] | None = None
+        self._stopped = False
+
+    def stop(self) -> None:
+        """Close the login window."""
+        self._stopped = True
+        if self._process is not None:
+            self._process.terminate()
 
     def run(self) -> None:
         ensure_media_tools_on_path()  # a Finder-launched GUI has a stripped PATH → node must resolve
         # First run on a fresh machine: download Chromium into the Playwright cache.
         # The .app bundles node + the Playwright driver, but not the ~1.5GB browser.
-        if not tiktok_auth.chromium_installed():
+        if not self.auth.chromium_installed():
             self.progress.emit("Setting up the browser (one-time, ~150 MB)… this can take a minute.")
             try:
                 inst = subprocess.run(
-                    tiktok_auth.chromium_install_command(), cwd=str(tiktok_auth.project_cwd()),
+                    self.auth.chromium_install_command(), cwd=str(self.auth.project_cwd()),
                     text=True, capture_output=True, timeout=900, check=False,
                 )
             except FileNotFoundError:
-                self.loginFinished.emit(False, "Could not find Node.js — install it (brew install node) to connect TikTok.")
+                self.loginFinished.emit(False, f"Could not find Node.js — install it (brew install node) to connect {self.name}.")
                 return
             except subprocess.TimeoutExpired:
                 self.loginFinished.emit(False, "Browser download timed out — check your connection and try again.")
                 return
-            if inst.returncode != 0 and not tiktok_auth.chromium_installed():
+            if inst.returncode != 0 and not self.auth.chromium_installed():
                 self.loginFinished.emit(False, "Couldn't set up the browser. " + (inst.stderr or "")[-200:])
                 return
-        self.progress.emit("Opening a TikTok login window… sign in there, then come back.")
-        cmd = tiktok_auth.login_command()
+        if self._stopped:
+            self.loginFinished.emit(False, "")
+            return
+        cmd = self.auth.login_command()
         try:
-            result = subprocess.run(
-                cmd, cwd=str(tiktok_auth.project_cwd()), text=True, capture_output=True,
-                timeout=360, check=False,
+            self._process = subprocess.Popen(
+                cmd, cwd=str(self.auth.project_cwd()), text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
             )
+            _out, stderr = self._process.communicate(timeout=660)
         except FileNotFoundError:
-            self.loginFinished.emit(False, "Could not find Node.js — install it (brew install node) to connect TikTok.")
+            self.loginFinished.emit(False, f"Could not find Node.js — install it (brew install node) to connect {self.name}.")
             return
         except subprocess.TimeoutExpired:
-            self.loginFinished.emit(tiktok_auth.connection_status().connected, "Login timed out — try again.")
+            self._process.terminate()
+            self.loginFinished.emit(self.auth.connection_status().connected, "Login timed out — try again.")
             return
         except Exception as exc:  # noqa: BLE001 - surface to UI
             self.loginFinished.emit(False, f"{type(exc).__name__}: {exc}")
             return
-        status = tiktok_auth.connection_status()
-        if status.connected:
-            tiktok_auth.harden_state_file()  # ensure the saved session is 0600
+        code = self._process.returncode
+        if code == 0 and self.auth.connection_status().connected:
+            self.auth.harden_state_file()  # ensure the saved session is 0600
             self.loginFinished.emit(True, "")
             return
-        stderr = result.stderr or ""
+        if self._stopped:
+            self.loginFinished.emit(False, "")
+            return
         if "Cannot find module" in stderr and "playwright" in stderr.lower():
             self.loginFinished.emit(
                 False, "Playwright isn't installed. In the Sound Cache folder run: npm install"
@@ -842,9 +876,9 @@ class _TikTokLoginWorker(QThread):
             self.loginFinished.emit(
                 False, "The browser isn't installed. Run: npx playwright install chromium"
             )
-        elif result.returncode == 6:
-            self.loginFinished.emit(False, "The login window was closed before sign-in finished.")
-        elif result.returncode == 7:
+        elif code == 6:
+            self.loginFinished.emit(False, "The login window was closed before the sign-in was finished.")
+        elif code == 7:
             self.loginFinished.emit(False, "Timed out waiting for sign-in.")
         else:
             tail = stderr.strip().splitlines()[-1:] or [""]
@@ -855,34 +889,42 @@ class TikTokConnectDialog(QDialog):
     """First-run onboarding: explain *why* a logged-in TikTok session is needed,
     then connect one via a real login window (or import an existing session)."""
 
+    auth = tiktok_auth
+    NAME = "TikTok"
+    WHY = (
+        "Sound Cache saves the real audio of a TikTok sound, not a screen recording."
+        "<ul style='margin-left:0; -qt-list-indent:1'>"
+        "<li style='margin-bottom:6px'>TikTok only gives that audio to a logged-in "
+        "browser, so Sound Cache uses your TikTok session to fetch the sounds you save.</li>"
+        "<li style='margin-bottom:6px'>You sign in on TikTok's own page. Sound Cache "
+        "<b>never sees your password</b>. Only the session is saved, on this Mac.</li>"
+        "<li>Sessions expire after a while. Reconnect when they do.</li></ul>"
+    )
+    OPENING = "Opening a TikTok login window… sign in there, then come back. This window updates automatically."
+    WITHOUT = "Sound Cache won't be able to fetch new sounds until you reconnect."
+    FILE_KIND = "Login state (*.json)"
+    FILE_HINT = "Advanced: use an existing Playwright storageState.json"
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Connect TikTok")
+        self.setWindowTitle(f"Connect {self.NAME}")
         self.setFixedWidth(520)
-        self._worker: _TikTokLoginWorker | None = None
+        self._worker: _LoginWorker | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
 
-        lead = QLabel("Connect your TikTok account")
+        lead = QLabel(f"Connect your {self.NAME} account")
         lead.setObjectName("previewTitle")
         layout.addWidget(lead)
 
-        why = QLabel(
-            "Sound Cache saves the real audio of a TikTok sound, not a screen recording."
-            "<ul style='margin-left:0; -qt-list-indent:1'>"
-            "<li style='margin-bottom:6px'>TikTok only gives that audio to a logged-in "
-            "browser, so Sound Cache uses your TikTok session to fetch the sounds you save.</li>"
-            "<li style='margin-bottom:6px'>You sign in on TikTok's own page. Sound Cache "
-            "<b>never sees your password</b>. Only the session is saved, on this Mac.</li>"
-            "<li>Sessions expire after a while. Reconnect when they do.</li></ul>"
-        )
+        why = QLabel(self.WHY)
         why.setWordWrap(True)
         why.setObjectName("onboardBody")
         layout.addWidget(why)
 
-        self.status_badge = TikTokStatusBadge()
+        self.status_badge = TikTokStatusBadge(name=self.NAME)
         layout.addWidget(self.status_badge)
 
         self.detail = QLabel("")
@@ -895,7 +937,7 @@ class TikTokConnectDialog(QDialog):
         self.disconnect_btn = QPushButton("Disconnect")
         self.disconnect_btn.setObjectName("cautionButton")
         self.disconnect_btn.clicked.connect(self._confirm_disconnect)
-        self.connect_btn = QPushButton("Connect TikTok account →")
+        self.connect_btn = QPushButton(f"Connect {self.NAME} account →")
         self.connect_btn.setObjectName("primaryButton")
         self.connect_btn.clicked.connect(self.start_login)
         close = QPushButton("Done")
@@ -911,11 +953,11 @@ class TikTokConnectDialog(QDialog):
         privacy = QLabel("Saved only on this Mac, readable only by you.")
         privacy.setWordWrap(True)
         privacy.setObjectName("muted")
-        privacy.setToolTip(str(tiktok_auth.state_path()))
+        privacy.setToolTip(str(self.auth.state_path()))
         self.import_btn = QToolButton()
         self.import_btn.setObjectName("linkButton")
         self.import_btn.setText("Import a login file…")
-        self.import_btn.setToolTip("Advanced: use an existing Playwright storageState.json")
+        self.import_btn.setToolTip(self.FILE_HINT)
         self.import_btn.clicked.connect(self.import_state)
         footer.addWidget(privacy, 1, Qt.AlignmentFlag.AlignVCenter)
         footer.addWidget(self.import_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -929,14 +971,13 @@ class TikTokConnectDialog(QDialog):
 
     def _confirm_disconnect(self) -> None:
         answer = QMessageBox.question(
-            self, "Disconnect TikTok?",
-            "Sound Cache won't be able to fetch new sounds until you reconnect.",
+            self, f"Disconnect {self.NAME}?", self.WITHOUT,
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.disconnect_state()
 
     def _refresh(self) -> None:
-        status = tiktok_auth.connection_status()
+        status = self.auth.connection_status()
         self.status_badge.set_status(status)
         # The card already says "session active"; the line below only carries news.
         self.detail.setText("" if status.connected else status.reason)
@@ -950,43 +991,42 @@ class TikTokConnectDialog(QDialog):
                 button.style().unpolish(button)
                 button.style().polish(button)
         self.disconnect_btn.setEnabled(status.connected)
-        self.connect_btn.setText("Reconnect TikTok →" if status.connected else "Connect TikTok account →")
+        self.connect_btn.setText(f"Reconnect {self.NAME} →" if status.connected else f"Connect {self.NAME} account →")
 
     def start_login(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None:
+            self._worker.stop()  # the button says Cancel now
             return
-        self.connect_btn.setEnabled(False)
+        self.connect_btn.setText("Cancel")
         self.import_btn.setEnabled(False)
-        self._say(
-            "Opening a TikTok login window… sign in there, then come back. "
-            "This window updates automatically."
-        )
-        self._worker = _TikTokLoginWorker(self)
+        self._say(self.OPENING)
+        self._worker = _LoginWorker(self.auth, self.NAME, self)
         self._worker.loginFinished.connect(self._on_login_finished)
         self._worker.progress.connect(self._say)
         self._worker.start()
 
     def _on_login_finished(self, connected: bool, message: str) -> None:
-        self._worker = None
-        self.connect_btn.setEnabled(True)
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.finished.connect(worker.deleteLater)
         self.import_btn.setEnabled(True)
         self._refresh()
         if connected:
-            self._say("✓ TikTok connected. You can close this and import your sounds.")
+            self._say(f"✓ {self.NAME} connected. You can close this and import your sounds.")
         elif message:
             self._say(message)
 
     def import_state(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import TikTok login (storageState.json)", "", "Login state (*.json)"
+            self, f"Import {self.NAME} login", "", self.FILE_KIND
         )
         if not path:
             return
         src = Path(path)
-        if not tiktok_auth.is_valid_state_file(src):
-            self._say("That file isn't a valid logged-in TikTok session.")
+        if not self.auth.is_valid_state_file(src):
+            self._say(f"That file isn't a valid logged-in {self.NAME} session.")
             return
-        dst = tiktok_auth.state_path()
+        dst = self.auth.state_path()
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -995,18 +1035,39 @@ class TikTokConnectDialog(QDialog):
             self._say(f"Could not import: {exc}")
             return
         self._refresh()
-        self._say("✓ Imported a TikTok session.")
+        self._say(f"✓ Imported a {self.NAME} session.")
 
     def disconnect_state(self) -> None:
-        tiktok_auth.disconnect()
+        self.auth.disconnect()
         self._refresh()
         self._say("Disconnected. Reconnect whenever you want to grab more sounds.")
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.wait(2000)
-        super().closeEvent(event)
+    def done(self, result: int) -> None:  # every way to close the dialog comes here
+        if self._worker is not None:
+            self._worker.stop()
+            self._worker.wait(5000)
+        super().done(result)
+
+
+class YouTubeConnectDialog(TikTokConnectDialog):
+    """The optional YouTube login, for networks that YouTube asks for one."""
+
+    auth = youtube_auth
+    NAME = "YouTube"
+    WHY = (
+        "YouTube asks some networks to sign in before it plays anything. Connect only if your YouTube "
+        "imports fail with that message."
+        "<ul style='margin-left:0; -qt-list-indent:1'>"
+        "<li style='margin-bottom:6px'><b>Use a spare account.</b> YouTube can limit or close an account "
+        "that is used for downloads.</li>"
+        "<li style='margin-bottom:6px'>You sign in on Google's own page. Sound Cache <b>never sees your "
+        "password</b>. Only the YouTube session is saved, on this Mac.</li>"
+        "<li>Sound Cache uses the login only when YouTube asks for it.</li></ul>"
+    )
+    OPENING = "Sign in to YouTube in the new window. When you see a page with plain text, you are done: the window closes by itself in half a minute."
+    WITHOUT = "Sound Cache then fetches from YouTube without a login, where YouTube allows it."
+    FILE_KIND = "Cookies (*.txt)"
+    FILE_HINT = "Advanced: use a cookies.txt file"
 
 
 class PlayButtonDelegate(QStyledItemDelegate):
@@ -1135,6 +1196,8 @@ class SettingsDialog(QDialog):
         phone_layout.addLayout(phone_actions)
         layout.addWidget(phone_group)
 
+        self.name_songs_checkbox = QCheckBox("Name songs with Shazam")
+        self.name_songs_checkbox.setChecked(settings.name_songs_enabled())
         self.telemetry_checkbox = QCheckBox("Share my saves on the public leaderboard")
         self.telemetry_checkbox.setChecked(settings.telemetry_enabled())
 
@@ -1193,7 +1256,7 @@ class SettingsDialog(QDialog):
         asr_layout.addLayout(retranscribe_row)
         layout.addWidget(asr_group)
 
-        account_group = QGroupBox("TIKTOK AND PRIVACY")
+        account_group = QGroupBox("ACCOUNTS AND PRIVACY")
         account_layout = QVBoxLayout(account_group)
         account_layout.setSpacing(6)
         tiktok_row = QHBoxLayout()
@@ -1206,10 +1269,26 @@ class SettingsDialog(QDialog):
         tiktok_row.addWidget(tiktok_note, 1)
         tiktok_row.addWidget(connect_tiktok)
         account_layout.addLayout(tiktok_row)
+        youtube_row = QHBoxLayout()
+        youtube_note = QLabel("YouTube needs a login only on some networks.")
+        youtube_note.setObjectName("muted")
+        youtube_note.setWordWrap(True)
+        connect_youtube = QPushButton("Connect YouTube…")
+        connect_youtube.clicked.connect(lambda: YouTubeConnectDialog(parent=self).exec())
+        youtube_row.addWidget(youtube_note, 1)
+        youtube_row.addWidget(connect_youtube)
+        account_layout.addLayout(youtube_row)
         account_layout.addSpacing(6)
+        account_layout.addWidget(self.name_songs_checkbox)
+        name_songs_note = QLabel("Off unless you turn it on. Shazam (Apple) gets a sound print of a few seconds, not the audio.")
+        name_songs_note.setWordWrap(True)
+        name_songs_note.setObjectName("muted")
+        name_songs_note.setContentsMargins(26, 0, 0, 0)
+        account_layout.addWidget(name_songs_note)
         account_layout.addWidget(self.telemetry_checkbox)
         telemetry_note = QLabel("Off unless you turn it on. Sends the sound ID, platform, title and artist. No account information.")
         telemetry_note.setObjectName("muted")
+        telemetry_note.setWordWrap(True)
         telemetry_note.setContentsMargins(26, 0, 0, 0)  # under the checkbox label, not its box
         account_layout.addWidget(telemetry_note)
         layout.addWidget(account_group)
@@ -1269,6 +1348,12 @@ class SettingsDialog(QDialog):
             device_secret=self.device_secret.text(),
         )
         self.settings.set_telemetry_enabled(self.telemetry_checkbox.isChecked())
+        if self.name_songs_checkbox.isChecked() != self.settings.name_songs_enabled():
+            window = self.parent()
+            if hasattr(window, "set_name_songs"):
+                window.set_name_songs(self.name_songs_checkbox.isChecked())
+            else:
+                self.settings.set_name_songs_enabled(self.name_songs_checkbox.isChecked())
         # Persist the chosen transcription engine (preserve the cloud/demucs fields).
         engine, model = self.asr_engine.currentData() or ("mlx-whisper", "base")
         c = self.settings.transcription_config()
@@ -1359,6 +1444,28 @@ def _qr_pixmap(data: str, target_px: int = 320, *, quiet_zone: int = 4) -> QPixm
                 painter.drawRect((x + quiet_zone) * scale, (y + quiet_zone) * scale, scale, scale)
     painter.end()
     return pixmap
+
+
+class PhoneDialog(QDialog):
+    """A code that opens a sound's page in the app on the phone, where a post is made."""
+
+    def __init__(self, site: str, url: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Use on your phone")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 24, 28, 24)
+        layout.setSpacing(14)
+        code = QLabel()
+        code.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        pixmap = _qr_pixmap(url, 260)
+        if pixmap is not None:
+            code.setPixmap(pixmap)
+        else:
+            code.setText(url)
+        text = QLabel(f"Scan this with your phone's camera. {site} opens on this sound.\nTap the button to use it, and add your video.")
+        text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(code)
+        layout.addWidget(text)
 
 
 class PairPhoneDialog(QDialog):
@@ -1607,6 +1714,80 @@ class _AnalysisWorker(QThread):
                 done += 1
                 self.progress.emit(done, total)
         write_event("gui.analysis_backfill_done", done=str(done), analyzed=str(ok))
+
+
+class _SoundReader(QThread):
+    """Makes the missing sound prints, compares them, and then asks Shazam for the missing song
+    names. The prints of a whole library take minutes, its names hours, so the names come last.
+    What is left goes on at the next launch."""
+
+    READERS = 3  # files at once: a network drive waits more than it works
+    MISSES_BEFORE_STOP = 8  # Shazam does not answer: leave the names for a later run
+
+    named = Signal(str)  # music_id
+    progress = Signal(str, int, int)  # what, done, total
+    compared = Signal()
+
+    def __init__(self, vm, *, name_songs: bool, skip: set[str], parent=None) -> None:
+        super().__init__(parent)
+        self._vm = vm
+        self.name_songs = name_songs  # the window clears it when the user turns it off
+        self.start_over = False  # the window sets it when there are new sounds: they go first
+        self.unanswered = 0
+        self._skip = skip  # files that could not be read since the app started
+        self._misses = 0
+
+    def _read(self, music_id: str, **what: bool) -> bool | None:
+        """Whether Shazam answered (False when it was not asked). None: the file can't be read."""
+        try:
+            return self._vm.read_sound(music_id, **what) is not None
+        except Exception as exc:  # noqa: BLE001 - one bad file must not stop the rest
+            if not self.isInterruptionRequested():
+                write_event("gui.sound_read_error", music_id=music_id, **exception_fields(exc))
+                self._skip.add(music_id)
+            return None
+
+    def _make_print(self, music_id: str) -> bool:
+        if self.isInterruptionRequested():
+            return False
+        return self._read(music_id, make_print=True, name_song=False) is not None
+
+    def _name(self, music_id: str) -> None:
+        if self.isInterruptionRequested() or self.start_over or not self.name_songs:
+            return
+        answered = self._read(music_id, make_print=False, name_song=True)
+        if answered:
+            self._misses = 0
+            self.named.emit(music_id)
+        elif answered is False:
+            self.unanswered += 1
+            self._misses += 1
+            if self._misses >= self.MISSES_BEFORE_STOP:
+                self.name_songs = False
+
+    def run(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        try:
+            todo = [item for item in self._vm.sounds_to_read(name_songs=self.name_songs) if item[0] not in self._skip]
+            to_print = [music_id for music_id, needs_print, _name in todo if needs_print]
+            to_name = [music_id for music_id, _print, needs_name in todo if needs_name]
+            if todo:
+                write_event("gui.sound_reader_started", prints=str(len(to_print)), names=str(len(to_name)))
+            with ThreadPoolExecutor(max_workers=self.READERS, thread_name_prefix="sound-reader") as pool:
+                new = set()
+                for done, (music_id, made) in enumerate(zip(to_print, pool.map(self._make_print, to_print)), start=1):
+                    new.update([music_id] if made else [])
+                    self.progress.emit("Reading sounds", done, len(to_print))
+                if not self.isInterruptionRequested() and (new or not self._vm.has_relations()):
+                    pairs = self._vm.compare_prints(new)
+                    write_event("gui.sound_prints_compared", new=str(len(new)), pairs=str(pairs))
+                    self.compared.emit()
+                for done, _named in enumerate(pool.map(self._name, to_name), start=1):
+                    self.progress.emit("Naming songs", done, len(to_name))
+        except Exception as exc:  # noqa: BLE001 - a dying run() must surface, not vanish
+            if not self.isInterruptionRequested():
+                write_event("gui.sound_reader_failed", **exception_fields(exc))
 
 
 class _TranscriptionQueueWorker(QThread):
@@ -2060,6 +2241,7 @@ def _failure_remedy(summary: str) -> str:
 class SoundVaultWindow(QMainWindow):
     previewHydrated = Signal(int, str, object)
     updateChecked = Signal(object, bool)  # (UpdateInfo|None, manual)
+    songAnswered = Signal(str, str)  # music_id, who did not answer ("" = answered)
 
     def __init__(self, *, vault_root: Path | None = None, settings: AppSettings | None = None) -> None:
         super().__init__()
@@ -2083,8 +2265,6 @@ class SoundVaultWindow(QMainWindow):
         self.records_by_id = {}
         self.current_inbox_rows = []
         self.inbox_rows_by_id = {}
-        self.current_dedupe_groups = []
-        self.dedupe_groups_by_id = {}
         self.current_preview_record = None
         self._pending_selected_music_id: str | None = None
         self.active_library_filter = "all"
@@ -2092,6 +2272,11 @@ class SoundVaultWindow(QMainWindow):
         self.library_sort_order = Qt.SortOrder.DescendingOrder
         self.continuous_play_enabled = False
         self._index_future = None
+        self._qt_audio_failed: set[str] = set()
+        self._sound_reader: _SoundReader | None = None
+        self._naming = False  # it is past the prints, at the song names
+        self._unreadable: set[str] = set()
+        self._undo_keep: list[dict] = []
         self._index_timer = QTimer(self)
         self._index_timer.setInterval(150)
         self._index_timer.timeout.connect(self._finish_async_index)
@@ -2357,7 +2542,7 @@ class SoundVaultWindow(QMainWindow):
         for label, view_name in [
             ("Ingest inbox", "inbox"),
             ("Review queues", "review"),
-            ("Duplicate review", "dedupe"),
+            ("Duplicates", "dedupe"),
             ("Worker status", "worker"),
             ("Settings", "settings"),
         ]:
@@ -2405,7 +2590,7 @@ class SoundVaultWindow(QMainWindow):
         choose = QPushButton("Choose vault")
         choose.clicked.connect(self.choose_vault)
         self.rebuild_button = QPushButton("Rebuild index")  # maintenance: not the loudest control
-        self.rebuild_button.clicked.connect(self.rebuild_index)
+        self.rebuild_button.clicked.connect(lambda: self.rebuild_index(full=True))
         for button in (choose, self.rebuild_button):
             button.setFixedHeight(32)
         top.addWidget(choose)
@@ -2441,7 +2626,7 @@ class SoundVaultWindow(QMainWindow):
         ).replace("__SIDEBAR_BG__", (_assets / "sidebar-bg.png").as_posix()).replace(
             "__CHEVRON__", (_assets / "chevron-down@2x.png").as_posix()
         ).replace("__CHECK__", (_assets / "check@2x.png").as_posix())
-        self.setStyleSheet(styled)
+        self.setStyleSheet(_with_installed_fonts(styled))
         self.show_view("library")
 
     def toggle_library_section(self) -> None:
@@ -2460,11 +2645,12 @@ class SoundVaultWindow(QMainWindow):
         sidebar_rows = [
             ("all", "All sounds", "Show full library"),
             ("favorites", "Favorites", "Show favorited sounds; drop rows here to favorite"),
-            ("smart:needs_transcript", "Not transcribed yet", "Sounds with audio that haven't been transcribed"),
+            ("smart:needs_transcript", "No transcript", "Sounds with audio that haven't been transcribed"),
             ("smart:instrumental", "Instrumentals", "Transcribed, but no speech was detected"),
             ("smart:missing_audio", "Missing audio", "Sounds with no local audio"),
             ("smart:high_popularity", "100K+ uses", "Popular sounds"),
-            ("smart:has_videos", "Has example videos", "Sounds with associated videos"),
+            ("smart:has_videos", "With videos", "Sounds with associated videos"),
+            ("smart:has_song", "Songs named", "Sounds with a released song in them"),
         ]
         for target_id, label, tooltip in sidebar_rows:
             button = LibraryDropButton(label, target_id, self.library_section)
@@ -2505,6 +2691,7 @@ class SoundVaultWindow(QMainWindow):
             "smart:missing_audio": sum(1 for r in records if r.local_audio_path is None),
             "smart:high_popularity": sum(1 for r in records if (r.usage_count or 0) >= 100_000),
             "smart:has_videos": sum(1 for r in records if r.associated_video_count > 0),
+            "smart:has_song": len(self.vm.db.search_ids("", ordered=False, media_filter="has_song")),
         }
         known = {r.music_id for r in records}
         for bin_row in self.vm.library_bins():
@@ -2538,6 +2725,8 @@ class SoundVaultWindow(QMainWindow):
             self._set_combo_by_data(self.usage_filter, "over_100k")
         elif value == "smart:has_videos":
             self._set_combo_by_data(self.media_filter, "has_videos")
+        elif value == "smart:has_song":
+            self._set_combo_by_data(self.media_filter, "has_song")
         elif value in {"all", "favorites"} or value.startswith("bin:"):
             self._set_combo_by_data(self.media_filter, "all")
             self._set_combo_by_data(self.usage_filter, "all")
@@ -2666,6 +2855,7 @@ class SoundVaultWindow(QMainWindow):
         self.media_filter.addItem("Missing transcript (any)", "missing_transcript")
         self.media_filter.addItem("  ↳ Not transcribed yet", "pending_transcript")
         self.media_filter.addItem("  ↳ Instrumental (no speech)", "empty_transcript")
+        self.media_filter.addItem("Song is known", "has_song")
         self.media_filter.addItem("Has associated videos", "has_videos")
         self.media_filter.addItem("Missing associated videos", "missing_videos")
         self.media_filter.addItem("Has evidence", "has_evidence")
@@ -2834,6 +3024,8 @@ class SoundVaultWindow(QMainWindow):
         # every handler above (preview, context menu, drag-out, play) serves both views.
         self.track_delegate = TrackRowDelegate(self)
         self.track_list = TrackListView(self.track_delegate)
+        self.track_delegate.loader = BackgroundLoader(self)
+        self.track_delegate.loader.arrived.connect(self.track_list.viewport().update)
         self.track_list.setModel(self.table.model())
         self.track_list.setModelColumn(SOUND_COL)
         self.track_list.setSelectionModel(self.table.selectionModel())
@@ -2842,9 +3034,6 @@ class SoundVaultWindow(QMainWindow):
             lambda point: self.open_library_context_menu(point, view=self.track_list)
         )
         self.track_list.doubleClicked.connect(lambda _index: self.play_selected_sound())
-        self.track_list.playRequested.connect(self.toggle_play_pause)
-        self.track_list.favoriteRequested.connect(self._favorite_current_track)
-        self.track_list.binRequested.connect(self._bin_menu_for_current_track)
         self.track_list.set_density(self.settings.library_density())
         self.library_stack = QStackedWidget()
         self.library_stack.addWidget(self.track_list)
@@ -2978,46 +3167,13 @@ class SoundVaultWindow(QMainWindow):
         return view
 
     def _build_dedupe_view(self) -> QWidget:
-        view = QWidget()
-        layout = QVBoxLayout(view)
-        layout.setContentsMargins(0, 0, 0, 0)
-        header = QHBoxLayout()
-        dedupe_title = QLabel("Duplicate review")
-        dedupe_title.setObjectName("sectionTitle")
-        refresh_dedupe = QPushButton("Refresh duplicate candidates")
-        refresh_dedupe.clicked.connect(self.refresh_dedupe_review)
-        mark_duplicates = QPushButton("Mark duplicates")
-        mark_duplicates.clicked.connect(lambda: self.record_selected_duplicate_decision("duplicates"))
-        mark_not_duplicates = QPushButton("Mark not duplicates")
-        mark_not_duplicates.clicked.connect(lambda: self.record_selected_duplicate_decision("not_duplicates"))
-        quarantine_duplicates = QPushButton("Quarantine duplicates")
-        quarantine_duplicates.setObjectName("dangerButton")
-        quarantine_duplicates.setToolTip(
-            "Keeps the selected candidate in the vault and moves only the other duplicate folders to reports/duplicate-quarantine."
-        )
-        quarantine_duplicates.clicked.connect(self.quarantine_selected_duplicates)
-        dedupe_title.setVisible(False)  # the page title above already names this page
-        header.addStretch(1)
-        header.addWidget(refresh_dedupe)
-        header.addWidget(mark_duplicates)
-        header.addWidget(mark_not_duplicates)
-        header.addWidget(quarantine_duplicates)
-        for button in (refresh_dedupe, mark_duplicates, mark_not_duplicates, quarantine_duplicates):
-            button.setFixedHeight(32)
-        layout.addLayout(header)
-        tables = QHBoxLayout()
-        self.dedupe_groups_table = QTableWidget(0, 4)
-        self.dedupe_groups_table.setHorizontalHeaderLabels(["group", "score", "candidates", "reason"])
-        self.dedupe_groups_table.itemSelectionChanged.connect(self.refresh_dedupe_candidates)
-        self._prepare_table(self.dedupe_groups_table, stretch_column=3)
-        self.dedupe_candidates_table = QTableWidget(0, 5)
-        self.dedupe_candidates_table.setHorizontalHeaderLabels(["play", "music id", "title", "artist", "audio/folder"])
-        self.dedupe_candidates_table.itemSelectionChanged.connect(self.update_preview_from_dedupe_selection)
-        self._prepare_table(self.dedupe_candidates_table, stretch_column=2)
-        tables.addWidget(self._surface(self.dedupe_groups_table), 1)
-        tables.addWidget(self._surface(self.dedupe_candidates_table), 2)
-        layout.addLayout(tables, 1)
-        return view
+        page = DuplicatesPage(self.track_delegate.artwork)
+        page.checkRequested.connect(self.check_duplicates)
+        page.playRequested.connect(self.play_duplicate)
+        page.keepRequested.connect(self.keep_duplicate)
+        page.differentRequested.connect(self.not_duplicates)
+        page.undoRequested.connect(self.undo_keep_duplicate)
+        return page
 
     def _build_worker_view(self) -> QWidget:
         view = QWidget()
@@ -3137,14 +3293,18 @@ class SoundVaultWindow(QMainWindow):
         self.copy_metadata = QPushButton("Copy metadata")
         self.copy_metadata.setEnabled(False)
         self.copy_metadata.clicked.connect(self.copy_selected_metadata)
-        self.open_tiktok_sound = QPushButton("Open TikTok sound")
+        self.open_tiktok_sound = QPushButton("Open in TikTok")
         self.open_tiktok_sound.setEnabled(False)
         self.open_tiktok_sound.clicked.connect(self.open_selected_tiktok_sound)
-        # Shown only for sounds TikTok linked to a published Spotify track.
-        self.open_spotify = QPushButton("Open in Spotify")
-        self.open_spotify.setObjectName("spotifyButton")
-        self.open_spotify.setVisible(False)
-        self.open_spotify.clicked.connect(self.open_selected_spotify)
+        self.use_phone = QPushButton("Use on phone")
+        self.use_phone.setToolTip("Show a code that opens this sound in the app on your phone")
+        self.use_phone.setEnabled(False)
+        self.use_phone.clicked.connect(self.use_on_phone)
+        self.song_card = SongCard(scroll_body)
+        self.song_card.askRequested.connect(self.ask_for_song)
+        self.song_card.linkRequested.connect(self._open_url)
+        self.song_card.soundRequested.connect(self.go_to_sound)
+        self.songAnswered.connect(self._on_song_answered)
         self.open_folder = QPushButton("Open folder")
         self.open_folder.setEnabled(False)
         self.open_folder.clicked.connect(self.open_selected_folder)
@@ -3198,30 +3358,44 @@ class SoundVaultWindow(QMainWindow):
         action_col = QVBoxLayout()
         action_col.setSpacing(6)
         self.open_tiktok_sound.setObjectName("previewPrimary")
-        action_col.addWidget(self.open_tiktok_sound)
-        action_col.addWidget(self.open_spotify)
+        source_row = QHBoxLayout()
+        source_row.setSpacing(6)
+        source_row.addWidget(self.open_tiktok_sound, 1)
+        source_row.addWidget(self.use_phone, 1)
+        action_col.addLayout(source_row)
         secondary = QHBoxLayout()
         secondary.setSpacing(6)
         secondary.addWidget(self.copy_metadata, 1)
         secondary.addWidget(self.open_folder, 1)
         action_col.addLayout(secondary)
-        for _btn in (self.copy_metadata, self.open_tiktok_sound, self.open_spotify, self.open_folder, self.open_video, self.open_video_url):
-            _btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for _btn in (self.copy_metadata, self.open_tiktok_sound, self.use_phone, self.open_folder, self.open_video, self.open_video_url):
+            _btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)  # equal widths, never wider than the pane
             _btn.setMinimumHeight(32)
         # One vertical rhythm: explicit gaps between blocks instead of a uniform spacing.
         scroll_layout.setSpacing(0)
         scroll_layout.addWidget(self.artwork_label, alignment=Qt.AlignmentFlag.AlignLeft)
         scroll_layout.addSpacing(14)
         scroll_layout.addLayout(title_block)
+        self.preview_post = QLabel(scroll_body)
+        self.preview_post.setObjectName("songNote")
+        self.preview_post.setTextFormat(Qt.TextFormat.PlainText)
+        self.preview_post.setWordWrap(True)
+        self.preview_post.setMinimumWidth(1)
+        self.preview_post.setVisible(False)
+        self._make_label_selectable(self.preview_post)
+        self.preview_post.setContentsMargins(0, 4, 0, 0)
+        scroll_layout.addWidget(self.preview_post)
         scroll_layout.addSpacing(12)
         scroll_layout.addWidget(self._build_preview_stats(scroll_body))
         scroll_layout.addSpacing(12)
         scroll_layout.addWidget(self.preview_waveform)
         scroll_layout.addWidget(self.progress_slider)
         scroll_layout.addWidget(self.time_label)
-        scroll_layout.addSpacing(14)
+        scroll_layout.addSpacing(12)
+        scroll_layout.addWidget(self.song_card)
+        scroll_layout.addSpacing(10)
         scroll_layout.addLayout(action_col)
-        scroll_layout.addSpacing(4)
+        scroll_layout.addSpacing(6)
         scroll_layout.addWidget(transcript_group, 1)
         scroll_layout.addSpacing(4)
         scroll_layout.addWidget(notes_group, 0)
@@ -3244,30 +3418,54 @@ class SoundVaultWindow(QMainWindow):
         return preview
 
     def setup_keyboard_shortcuts(self) -> None:
-        find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
-        find_shortcut.activated.connect(self.focus_search)
-        copy_shortcut = QShortcut(QKeySequence.StandardKey.Copy, self)
-        copy_shortcut.activated.connect(self.copy_selected_metadata)
-        play_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        play_shortcut.activated.connect(self.play_selected_sound)
-        escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        escape_shortcut.activated.connect(self.clear_search)
-        # ⌘1–⌘5 jump between the main views (design board 4, "Keyboard").
-        for number, view_name in enumerate(("library", "inbox", "review", "dedupe", "worker"), start=1):
-            shortcut = QShortcut(QKeySequence(f"Ctrl+{number}"), self)
-            shortcut.activated.connect(lambda name=view_name: self.show_view(name))
-        detail_shortcut = QShortcut(QKeySequence("Ctrl+I"), self)
-        detail_shortcut.activated.connect(self.toggle_detail_pane)
+        """Single keys only. Shortcuts with ⌘ belong to the menu bar: Qt runs neither of
+        two actions with the same keys, so a second registration here would break both."""
+        from sound_vault.ui.shortcuts import SingleKeys, no_click_focus
+
+        self._single_keys = SingleKeys(self)
+        no_click_focus(self)
+        self.search_box.returnPressed.connect(self.focus_sounds)
+
+    def show_shortcuts(self) -> None:
+        from sound_vault.ui.shortcuts import ShortcutsDialog
+
+        ShortcutsDialog(self).exec()
 
     def focus_search(self) -> None:
+        self.show_view("library")
         self.search_box.setFocus()
         self.search_box.selectAll()
-        self.statusBar().showMessage("Search focused", 1500)
 
-    def clear_search(self) -> None:
+    def focus_sounds(self) -> None:
+        """Give the keyboard to the list of sounds, so that the arrow keys work at once."""
+        if self.stack.currentWidget() is self.library_view:
+            self._library_view().setFocus()
+
+    def leave_search(self) -> None:
+        """Esc: leave the text field, and clear the search if there is one."""
+        self.focus_sounds()
         if self.search_box.text():
             self.search_box.clear()
-            self.statusBar().showMessage("Search cleared", 1500)
+
+    def play_or_pause(self) -> None:
+        """Space: the selected sound plays, or pauses if it is the one playing."""
+        if self.current_preview_record is None:
+            self.toggle_play_pause()
+        else:
+            self.play_selected_sound()
+
+    def play_from_start(self) -> None:
+        self.play_selected_sound(start_fraction=0.0)
+
+    def seek_back(self) -> None:
+        self._seek_by(-5000)
+
+    def seek_forward(self) -> None:
+        self._seek_by(5000)
+
+    def _seek_by(self, step_ms: int) -> None:
+        if self.progress_slider.maximum() > 0:
+            self.seek_playback(min(self.progress_slider.maximum(), max(0, self.progress_slider.value() + step_ms)))
 
     def reset_library_filters(self) -> None:
         self.active_library_filter = "all"
@@ -3397,7 +3595,9 @@ class SoundVaultWindow(QMainWindow):
         return self.external_audio_process is not None and self.external_audio_process.poll() is None
 
     def _should_use_external_audio(self, target: Path | str) -> bool:
-        if not isinstance(target, Path):
+        """The macOS command-line players are for files that Qt's player could not play. They
+        cannot pause, and only one of them can seek."""
+        if not isinstance(target, Path) or str(target) not in self._qt_audio_failed:
             return False
         if _env_flag("SOUND_VAULT_DISABLE_AFPLAY"):
             return False
@@ -3608,6 +3808,8 @@ class SoundVaultWindow(QMainWindow):
                 self.table.viewport().update()
         if hasattr(self, "track_list"):
             self.track_list.viewport().update()
+        if hasattr(self, "dedupe_view"):
+            self.dedupe_view.set_playing(music_id)
         bar = getattr(self, "now_playing_bar", None)
         if bar is not None:
             if music_id:
@@ -3753,11 +3955,12 @@ class SoundVaultWindow(QMainWindow):
         # crash Qt with SIGABRT.
         workers = [
             getattr(self, name, None)
-            for name in ("_poll_worker", "_import_worker", "_transcribe_worker", "_transcribe_queue_worker", "_analysis_worker")
+            for name in ("_poll_worker", "_import_worker", "_transcribe_worker", "_transcribe_queue_worker", "_analysis_worker", "_sound_reader")
         ]
         for worker in workers:
             if worker is not None and worker.isRunning():
                 worker.requestInterruption()
+        self.vm.songid.close()  # ends the reads that are waiting for the helper
         for worker in workers:
             if worker is not None and worker.isRunning():
                 worker.wait(10000)
@@ -3780,7 +3983,7 @@ class SoundVaultWindow(QMainWindow):
         self._set_combo_by_data(self.status_filter, str(state.get("status_filter") or "all"))
         self._set_combo_by_data(self.usage_filter, str(state.get("usage_filter") or "all"))
         self.active_library_filter = str(state.get("library_filter") or "all")
-        valid_filters = {"all", "favorites", "smart:needs_transcript", "smart:instrumental", "smart:missing_audio", "smart:high_popularity", "smart:has_videos"}
+        valid_filters = {"all", "favorites", "smart:needs_transcript", "smart:instrumental", "smart:missing_audio", "smart:high_popularity", "smart:has_videos", "smart:has_song"}
         valid_filters.update(f"bin:{bin_row.id}" for bin_row in self.vm.library_bins())
         if self.active_library_filter not in valid_filters:
             self.active_library_filter = "all"
@@ -3808,7 +4011,7 @@ class SoundVaultWindow(QMainWindow):
             "library": (self.library_view, "Library"),
             "inbox": (self.inbox_view, "Shortcut inbox"),
             "review": (self.review_view, "Review queues"),
-            "dedupe": (self.dedupe_view, "Duplicate review"),
+            "dedupe": (self.dedupe_view, "Duplicates"),
             "worker": (self.worker_view, "Worker status"),
         }
         widget, title = mapping.get(name, mapping["library"])
@@ -3836,6 +4039,7 @@ class SoundVaultWindow(QMainWindow):
             # Surface transcripts that finished while the library tab was hidden.
             self._library_needs_transcript_refresh = False
             self.refresh_table()
+        self.focus_sounds()
 
     def choose_vault(self) -> None:
         self.open_vault()
@@ -3899,6 +4103,8 @@ class SoundVaultWindow(QMainWindow):
         old_vm = getattr(self, "vm", None)
         if old_vm is not None:
             old_vm.close()
+        if self._sound_reader is not None:  # it starts again for the new vault
+            self._sound_reader.requestInterruption()
         # The previous vault's index rebuild may still be running on its (now
         # shut-down) executor. Drop our handle so (a) rebuild_index() doesn't
         # early-return "already running" and skip the new vault, and (b) the stale
@@ -3962,14 +4168,26 @@ class SoundVaultWindow(QMainWindow):
         self._add_action(edit_menu, "Paste", lambda: self._edit_route("paste"), "Ctrl+V")
         self._add_action(edit_menu, "Select All", lambda: self._edit_route("selectAll"), "Ctrl+A")
         edit_menu.addSeparator()
-        self._add_action(edit_menu, "Find / Search", self.focus_search, "Ctrl+F")
+        self._add_action(edit_menu, "Search", self.focus_search, "Ctrl+F")
+
+        sound_menu = bar.addMenu("&Sound")
+        self._add_action(sound_menu, "Next Sound", self.select_next_sound, "Ctrl+Right")
+        self._add_action(sound_menu, "Previous Sound", self.select_previous_sound, "Ctrl+Left")
+        self._add_action(sound_menu, "Keep Playing", lambda: self.continuous_play_button.click(), "Ctrl+Shift+K")
+        sound_menu.addSeparator()
+        self._add_action(sound_menu, "Name This Song", self.ask_for_song, "Ctrl+J")
+        self._add_action(sound_menu, "Use on Your Phone…", self.use_on_phone, "Ctrl+Shift+P")
+        self._add_action(sound_menu, "Copy Link", self.copy_selected_canonical_url, "Ctrl+Shift+C")
+        self._add_action(sound_menu, "Open Where It Came From", self.open_selected_tiktok_sound, "Ctrl+Return")
+        self._add_action(sound_menu, "Show in Finder", self.open_selected_folder, "Ctrl+Shift+F")
 
         view_menu = bar.addMenu("&View")
         self._add_action(view_menu, "Library", lambda: self.show_view("library"), "Ctrl+1")
         self._add_action(view_menu, "Shortcut Inbox", lambda: self.show_view("inbox"), "Ctrl+2")
         self._add_action(view_menu, "Review Queues", lambda: self.show_view("review"), "Ctrl+3")
-        self._add_action(view_menu, "Duplicate Review", lambda: self.show_view("dedupe"), "Ctrl+4")
+        self._add_action(view_menu, "Duplicates", lambda: self.show_view("dedupe"), "Ctrl+4")
         self._add_action(view_menu, "Worker Status", lambda: self.show_view("worker"), "Ctrl+5")
+        self._add_action(view_menu, "Show or Hide Details", self.toggle_detail_pane, "Ctrl+I")
         view_menu.addSeparator()
         filter_menu = view_menu.addMenu("Filter Library")
         for label, value in (
@@ -3979,21 +4197,28 @@ class SoundVaultWindow(QMainWindow):
             ("Missing audio", "smart:missing_audio"),
             ("100K+ uses", "smart:high_popularity"),
             ("Has example videos", "smart:has_videos"),
+            ("Songs named", "smart:has_song"),
         ):
             self._add_action(filter_menu, label, lambda v=value: self.apply_library_filter(v))
         view_menu.addSeparator()
-        self._add_action(view_menu, "Rebuild Index", self.rebuild_index, "Ctrl+R")
+        self._add_action(view_menu, "Rebuild Index", lambda: self.rebuild_index(full=True), "Ctrl+R")
 
         vault_menu = bar.addMenu("&Vault")
         self._add_action(vault_menu, "Connect TikTok…", self.open_tiktok_connect)
-        self._add_action(vault_menu, "Rebuild Index", self.rebuild_index)
+        self._add_action(vault_menu, "Connect YouTube…", self.open_youtube_connect)
+        self._add_action(vault_menu, "Rebuild Index", lambda: self.rebuild_index(full=True))
         self._add_action(vault_menu, "Transcribe Pending Sounds", lambda: self._start_backlog_transcription(force=True))
+        self.name_songs_action = self._add_action(vault_menu, "Name Songs with Shazam", self.toggle_name_songs)
+        self.name_songs_action.setCheckable(True)
+        self.name_songs_action.setChecked(self.settings.name_songs_enabled())
+        self.name_songs_action.setEnabled(self.vm.songid.available)
         self._add_action(vault_menu, "Vault Info…", self.show_vault_info)
         vault_menu.addSeparator()
         self._add_action(vault_menu, "Repair Names for Portability…", self.repair_folder_portability)
         self._add_action(vault_menu, "Setup Wizard…", self.run_onboarding)
 
         help_menu = bar.addMenu("&Help")
+        self._add_action(help_menu, "Keyboard Shortcuts…", self.show_shortcuts, "Ctrl+/")
         self._add_action(help_menu, "Check for Updates…", lambda: self._check_for_updates(manual=True))
         self._add_action(help_menu, "Welcome / Setup Wizard…", self.run_onboarding)
         self._add_action(help_menu, "Open App Data Folder", self.open_data_folder)
@@ -4086,6 +4311,9 @@ class SoundVaultWindow(QMainWindow):
         """Route standard Edit actions to the focused widget (text fields, notes,
         table) — the same widgets handle these natively, so the menu just exposes them."""
         widget = QApplication.focusWidget()
+        if method == "copy" and not hasattr(widget, "textCursor") and not hasattr(widget, "selectedText"):
+            self.copy_selected_metadata()  # no text field: copy the selected sound's details
+            return
         handler = getattr(widget, method, None)
         if callable(handler):
             handler()
@@ -4207,7 +4435,20 @@ class SoundVaultWindow(QMainWindow):
         except OSError:
             return False
 
-    def rebuild_index(self) -> None:
+    def _show_last_index(self) -> None:
+        """At launch, show the index from last time at once; the scan then brings it up to date."""
+        try:
+            if self.current_rows or not self.vm.db.stats().total_sounds:
+                return
+            self.stats_label.setText(self.vm.stats_text())
+            self.refresh_table()
+            self._update_sidebar_counts()
+        except sqlite3.Error as exc:  # the scan replaces an unreadable index
+            write_event("gui.last_index_unreadable", **exception_fields(exc))
+
+    def rebuild_index(self, *, full: bool = False) -> None:
+        """Bring the index up to date in the background. ``full`` (the Rebuild index
+        command) reads every folder, also those that look unchanged."""
         if self._index_future is not None and not self._index_future.done():
             self.statusBar().showMessage("Index rebuild already running", 2500)
             return
@@ -4234,10 +4475,11 @@ class SoundVaultWindow(QMainWindow):
             vault_root=str(self.vault_root),
             index_path=str(index_path_for_vault(self.vault_root)),
         )
+        self._show_last_index()
         self.worker_label.setText("Worker\nindexing…")
         self._set_index_status("INDEXING", state="running")
         self.rebuild_button.setEnabled(False)
-        self._index_future = self.vm.rebuild_index_async()
+        self._index_future = self.vm.rebuild_index_async(full=full)
         self._index_timer.start()
 
     def _finish_async_index(self) -> None:
@@ -4263,6 +4505,7 @@ class SoundVaultWindow(QMainWindow):
             # before transcription was wired up (or in an older build).
             QTimer.singleShot(1500, self._start_backlog_transcription)
             QTimer.singleShot(2500, self._start_analysis_backfill)
+            self._start_sound_reader()
         except Exception as exc:
             self.worker_label.setText(f"Worker\nindex error: {exc}")
             self.stats_label.setText("index failed")
@@ -4291,6 +4534,7 @@ class SoundVaultWindow(QMainWindow):
             media_filter=str(media_filter or "all"),
             status_filter=str(status_filter or "all"),
             usage_filter=str(usage_filter or "all"),
+            ordered=False,  # _sort_library_rows sets the order
         )
         self.current_rows = self._apply_library_collection_filter(self.current_rows)
         self.current_rows = self._apply_track_filters(self.current_rows)
@@ -4310,7 +4554,7 @@ class SoundVaultWindow(QMainWindow):
         # Model reset — O(1) per cell on demand instead of building 11×N
         # QTableWidgetItems on every keystroke/filter/sort (the old beach-ball).
         favorites_set = set(self.vm.favorite_music_ids())
-        playable_set = {r.music_id for r in self.current_rows if self._record_has_playable_pointer(r)}
+        playable_set = {r.music_id for r in self.current_rows if r.has_playable_pointer}
         self.table.library_model().set_rows(self.current_rows, favorites=favorites_set, playable=playable_set)
         self.table.horizontalHeader().setSortIndicator(self.library_sort_column, self.library_sort_order)
         if self.current_rows:
@@ -4412,52 +4656,30 @@ class SoundVaultWindow(QMainWindow):
     def _sort_library_rows(self) -> None:
         reverse = self.library_sort_order == Qt.SortOrder.DescendingOrder
         favorites_set = set(self.vm.favorite_music_ids()) if self.library_sort_column == 0 else frozenset()
-
-        def sort_key(record):
-            match self.library_sort_column:
-                case 0:
-                    return 1 if record.music_id in favorites_set else 0
-                case 1:
-                    return 1 if self._record_has_playable_pointer(record) else 0
-                case 2:
-                    return (record.title or record.music_id or "").lower()
-                case 3:
-                    return (record.artist or "").lower()
-                case 4:
-                    return (record.status or "").lower()
-                case 5:
-                    return record.added_at or ""
-                case 6:
-                    return record.packaged_at or ""
-                case 7:
-                    return record.usage_count if record.usage_count is not None else -1
-                case 8:
-                    return record.associated_video_count
-                case 9:
-                    return 1 if self._record_has_playable_pointer(record) else 0
-                case 10:
-                    return (", ".join(record.tags[:3]) or record.status or "").lower()
-                case 100:  # BPM_SORT_KEY; unknown tempos sort last
-                    return record.bpm if record.bpm is not None else float("inf")
-                case _:
-                    return (record.title or record.music_id or "").lower()
-
-        self.current_rows.sort(key=lambda record: (sort_key(record), record.music_id), reverse=reverse)
+        by_title = lambda record: (record.title or record.music_id or "").lower()  # noqa: E731 - a table of sort keys
+        by_playable = lambda record: record.has_playable_pointer  # noqa: E731
+        sort_key = {
+            0: lambda record: record.music_id in favorites_set,
+            1: by_playable,
+            2: by_title,
+            3: lambda record: (record.artist or "").lower(),
+            4: lambda record: (record.status or "").lower(),
+            5: lambda record: record.added_at or "",
+            6: lambda record: record.packaged_at or "",
+            7: lambda record: record.usage_count if record.usage_count is not None else -1,
+            8: attrgetter("associated_video_count"),
+            9: by_playable,
+            10: lambda record: (", ".join(record.tags[:3]) or record.status or "").lower(),
+            BPM_SORT_KEY: lambda record: record.bpm if record.bpm is not None else float("inf"),  # unknown tempos sort last
+        }.get(self.library_sort_column, by_title)
+        # Equal keys order by music_id. Sorts are stable, also in reverse, so this is the
+        # same as sorting by (key, music_id) but compares plain values.
+        self.current_rows.sort(key=attrgetter("music_id"), reverse=reverse)
+        self.current_rows.sort(key=sort_key, reverse=reverse)
 
     @staticmethod
     def _record_has_playable_pointer(record) -> bool:
-        if record.local_audio_path is not None:
-            return True
-        if not isinstance(record.raw, dict):
-            return False
-        for key in ("preview_url", "audio_url", "media_url"):
-            value = record.raw.get(key)
-            if isinstance(value, str) and value.startswith(("http://", "https://")):
-                return True
-        paths = record.raw.get("paths")
-        if not isinstance(paths, dict):
-            return False
-        return any(paths.get(key) for key in ("audio", "preview", "preview_audio", "m4a", "file"))
+        return record.has_playable_pointer
 
     def _selected_music_id(self) -> str | None:
         selected_rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() is not None else []
@@ -4496,12 +4718,7 @@ class SoundVaultWindow(QMainWindow):
         return tuple(out)
 
     def _restore_library_selection(self, selected_music_id: str | None, scroll_value: int) -> None:
-        target_row = 0
-        if selected_music_id:
-            for row_idx in range(self.table.rowCount()):
-                if self.table.music_id_at(row_idx) == selected_music_id:
-                    target_row = row_idx
-                    break
+        target_row = max(0, self._row_for_music_id(selected_music_id)) if selected_music_id else 0
         self.table.clearSelection()
         self.table.selectRow(target_row)
         self._library_view().verticalScrollBar().setValue(scroll_value)
@@ -4535,8 +4752,8 @@ class SoundVaultWindow(QMainWindow):
         self.open_video.setEnabled(False)
         self.open_video_url.setEnabled(False)
         self.open_folder.setEnabled(False)
-        self.open_tiktok_sound.setEnabled(False)
-        self.open_spotify.setVisible(False)
+        self._show_source(None)
+        self._show_song(None)
         self.copy_metadata.setEnabled(False)
         self.progress_slider.setRange(0, 0)
         self.time_label.setText("0:00 / 0:00")
@@ -4613,8 +4830,8 @@ class SoundVaultWindow(QMainWindow):
         self._populate_evidence(record)
         self._populate_videos(record)
         self.open_folder.setEnabled(record.folder_path is not None)
-        self.open_tiktok_sound.setEnabled(self._sound_url_for_record(record) is not None)
-        self.open_spotify.setVisible(self._spotify_url_for_record(record) is not None)
+        self._show_source(record)
+        self._show_song(record)
         self.copy_metadata.setEnabled(True)
         self._set_preview_stats(record)
         target = self.vm.play_target_for(record)
@@ -4899,38 +5116,152 @@ class SoundVaultWindow(QMainWindow):
             return
         url = self._sound_url_for_record(self.current_preview_record)
         if url is None:
-            self.statusBar().showMessage("No TikTok sound URL in metadata", 2500)
+            self.statusBar().showMessage("This sound has no link", 2500)
             return
-        self._open_web_url(url, success_msg="Opened TikTok sound page")
+        self._open_web_url(url, success_msg="Opened in your browser")
 
-    @staticmethod
-    def _spotify_url_for_record(record) -> str | None:
-        """The captured 'Add to Spotify' link for a record, if it's a real https
-        spotify.com URL (the value is third-party-scraped, so validate the host)."""
-        raw = getattr(record, "raw", None)
-        url = str(raw.get("spotify_url") or "").strip() if isinstance(raw, dict) else ""
-        if not url:
-            return None
-        from urllib.parse import urlparse
-
-        try:
-            parsed = urlparse(url)
-        except (ValueError, TypeError):
-            return None
-        host = (parsed.hostname or "").lower()
-        if parsed.scheme.lower() == "https" and (host == "spotify.com" or host.endswith(".spotify.com")):
-            return url
-        return None
-
-    def open_selected_spotify(self) -> None:
-        if self.current_preview_record is None:
-            self.statusBar().showMessage("No selected sound to open", 2500)
+    def _show_song(self, record) -> None:
+        """The song card, and other sounds in the library that share audio with this one."""
+        if record is None:
+            self.song_card.show_song(SongView())
             return
-        url = self._spotify_url_for_record(self.current_preview_record)
-        if url is None:
-            self.statusBar().showMessage("This sound has no Spotify link", 2500)
+        related = self.vm.related_sounds(record.music_id)[:MAX_RELATED]
+        names = {r.music_id: display_title(r) for r in self.vm.db.get_many([r.other for r in related])} if related else {}
+        view = song_view(record, can_ask=self.vm.songid.available)
+        self.song_card.show_song(view, [(r, names[r.other]) for r in related if r.other in names])
+
+    def _show_sound_again(self, music_id: str) -> None:
+        """The song or the relatives of ``music_id`` changed: update its row and the details."""
+        fresh = self.vm.db.get(music_id)
+        if fresh is None:
             return
-        self._open_web_url(url, success_msg="Opened in Spotify")
+        if music_id in self.records_by_id:
+            self.records_by_id[music_id] = fresh
+            self.table.library_model().set_record(fresh)
+        shown = self.current_preview_record
+        if shown is not None and shown.music_id == music_id:
+            self.current_preview_record = fresh
+            self._show_song(fresh)
+
+    def ask_for_song(self, who: str = "shazam") -> None:
+        """Ask Shazam (or TikTok, for a sound Shazam does not know) about the sound in the details."""
+        record = self.current_preview_record
+        if record is None or not self.song_card.ask_button.isEnabled():
+            return
+        music_id = record.music_id
+        if who == "shazam" and not (self.vm.songid.available and record.local_audio_path is not None):
+            self.statusBar().showMessage("Song names need macOS 14 and a sound with audio.", 5000)
+            return
+        self.song_card.show_busy()
+
+        def ask() -> None:
+            try:
+                if who == "tiktok":
+                    self.vm.reenrich_incomplete_async(music_ids=[music_id]).result()
+                    fresh = self.vm.db.get(music_id)
+                    answered = bool(fresh is not None and fresh.raw.get("song_checked_at"))
+                else:
+                    answered = self.vm.read_sound(music_id, make_print=False, name_song=True, now=True) is not None
+            except Exception as exc:  # noqa: BLE001 - shown to the user below
+                write_event("gui.ask_for_song_error", music_id=music_id, **exception_fields(exc))
+                answered = False
+            try:
+                self.songAnswered.emit(music_id, "" if answered else who)
+            except RuntimeError:  # the window closed meanwhile
+                pass
+
+        threading.Thread(target=ask, name="ask-for-song", daemon=True).start()
+
+    def _on_song_answered(self, music_id: str, silent: str) -> None:
+        if silent:
+            self.statusBar().showMessage(f"{'TikTok' if silent == 'tiktok' else 'Shazam'} didn't answer. Try again in a moment.", 6000)
+        self._show_sound_again(music_id)
+        self._update_sidebar_counts()
+
+    def toggle_name_songs(self) -> None:
+        """Vault menu: ask Shazam about every sound, now and for each new one."""
+        turn_on = not self.settings.name_songs_enabled()
+        if turn_on:
+            choice = QMessageBox.question(
+                self,
+                "Name songs with Shazam",
+                "Sound Cache asks Shazam which song is in each sound you have, and in each new one. "
+                "Shazam belongs to Apple. It gets a sound print of a few seconds, not the audio and not your name. "
+                "You can turn this off at any time.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            )
+            turn_on = choice == QMessageBox.StandardButton.Ok
+        self.set_name_songs(turn_on)
+
+    def set_name_songs(self, on: bool) -> None:
+        self.settings.set_name_songs_enabled(on)
+        self.name_songs_action.setChecked(on)
+        if on:
+            self._start_sound_reader()
+        elif self._sound_reader is not None:
+            self._sound_reader.name_songs = False
+
+    def _start_sound_reader(self) -> None:
+        """Sound prints for all sounds without one, and song names if the user wants them."""
+        if not self.vm.songid.available or _env_flag("SOUND_VAULT_SAFE_MODE") or _env_flag("SOUND_VAULT_DISABLE_SOUND_PRINTS"):
+            return
+        if self._sound_reader is not None:
+            self._sound_reader.start_over = True
+            return
+        reader = _SoundReader(self.vm, name_songs=self.settings.name_songs_enabled(), skip=self._unreadable, parent=self)
+        reader.named.connect(self._show_sound_again)
+        reader.progress.connect(self._on_sound_reader_progress)
+        reader.compared.connect(self._on_prints_compared)
+        reader.finished.connect(self._on_sound_reader_finished)
+        reader.finished.connect(reader.deleteLater)
+        self._sound_reader, self._naming = reader, False
+        reader.start()
+
+    def _on_sound_reader_progress(self, what: str, done: int, total: int) -> None:
+        reader = self._sound_reader
+        stopped = reader is None or reader.start_over or (what == "Naming songs" and not reader.name_songs)
+        if total >= 10 and not stopped and (done % (10 if what == "Reading sounds" else 100) == 0 or done == 1):
+            self.statusBar().showMessage(f"{what} in the background: {done:,} of {total:,}", 8000)
+        if done == total or done % 5 == 0 and what == "Naming songs":
+            self._update_sidebar_counts()
+        if (what == "Naming songs") != self._naming:
+            self._naming = not self._naming
+            if self.stack.currentWidget() is self.dedupe_view:
+                self.refresh_dedupe_review()
+
+    def _on_prints_compared(self) -> None:
+        if self.stack.currentWidget() is self.dedupe_view:
+            self.refresh_dedupe_review()
+        self._update_sidebar_counts()
+        if self.current_preview_record is not None:
+            self._show_sound_again(self.current_preview_record.music_id)
+
+    def _on_sound_reader_finished(self) -> None:
+        reader, self._sound_reader = self._sound_reader, None
+        if self.stack.currentWidget() is self.dedupe_view:
+            self.refresh_dedupe_review()
+        if not self.isVisible():
+            return
+        if reader is not None and (reader.start_over or reader.isInterruptionRequested()):
+            self._start_sound_reader()
+        elif reader is not None and reader.unanswered:
+            QTimer.singleShot(30 * 60 * 1000, self._start_sound_reader)
+
+    def go_to_sound(self, music_id: str) -> None:
+        """Select a sound in the library, also when the current search or filter hides it."""
+        self.show_view("library")
+        if self._row_for_music_id(music_id) < 0:
+            self.reset_library_filters()
+            self.refresh_table()
+        row = self._row_for_music_id(music_id)
+        if row >= 0:
+            self._select_library_row(row)
+            self._library_view().scrollTo(self._library_view().model().index(row, SOUND_COL))
+
+    def use_on_phone(self) -> None:
+        site, url = self._source_page(self.current_preview_record)
+        if url:
+            PhoneDialog(site, url, parent=self).exec()
 
     def copy_selected_metadata(self) -> None:
         if self.current_preview_record is None:
@@ -5259,8 +5590,10 @@ class SoundVaultWindow(QMainWindow):
         if event.type() == QEvent.Type.Resize and body is not None and obj is body.parentWidget():
             right = self._sync_inspector_padding()
             side = max(160, event.size().width() - self.INSPECTOR_PAD - right)
-            if self.artwork_label.width() != side:
-                self.artwork_label.setFixedSize(side, side)
+            # Not a full square in a low window: the song and the buttons should be in view.
+            height = min(side, max(150, round(event.size().height() * 0.27)))
+            if self.artwork_label.width() != side or self.artwork_label.height() != height:
+                self.artwork_label.setFixedSize(side, height)
                 if self.current_preview_record is not None:
                     self._populate_artwork(self.current_preview_record)
                 else:
@@ -5311,7 +5644,7 @@ class SoundVaultWindow(QMainWindow):
         copy_menu.addAction(metadata_action)
         copy_menu.addAction(audio_path_action)
         copy_menu.addAction(canonical_action)
-        open_sound_action = QAction("Open TikTok sound page", self)
+        open_sound_action = QAction(f"Open in {self._source_page(self.current_preview_record)[0] or 'browser'}", self)
         open_sound_action.triggered.connect(self.open_selected_tiktok_sound)
         folder_action = QAction("Open sound folder", self)
         folder_action.triggered.connect(self.open_selected_folder)
@@ -5359,25 +5692,51 @@ class SoundVaultWindow(QMainWindow):
             5000,
         )
         self.show_view("dedupe")
-        self._select_duplicate_group(group.group_id)
 
     @staticmethod
-    def _sound_url_for_record(record) -> str | None:
-        raw = record.raw if isinstance(record.raw, dict) else {}
+    def _source_page(record) -> tuple[str, str]:
+        """(site name, address) of the page a sound came from: the platform's own page for the
+        sound if it has one, because there "Use this sound" is one tap away."""
+        raw = record.raw if record is not None and isinstance(record.raw, dict) else {}
+        sound, post = (raw.get(key) if isinstance(raw.get(key), dict) else {} for key in ("native_sound", "post"))
         for value in (
-            record.canonical_url,
-            record.source_music_url,
-            raw.get("canonical_url"),
-            raw.get("mobile_music_url"),
-            raw.get("source_music_url"),
-            raw.get("music_url"),
-            raw.get("tiktok_music_url"),
-            raw.get("share_url"),
-            raw.get("url"),
+            sound.get("url"),
+            getattr(record, "canonical_url", ""),
+            getattr(record, "source_music_url", ""),
+            *(raw.get(key) for key in ("canonical_url", "mobile_music_url", "source_music_url", "music_url", "tiktok_music_url", "share_url", "url")),
+            post.get("url"),
         ):
-            if isinstance(value, str) and value.startswith(("https://", "http://")) and "tiktok.com" in value:
-                return value
-        return None
+            if isinstance(value, str) and value.startswith(("https://", "http://")):
+                host = (urllib.parse.urlparse(value).hostname or "").removeprefix("www.")
+                for domain, name in (("tiktok.com", "TikTok"), ("instagram.com", "Instagram"), ("youtube.com", "YouTube"),
+                                     ("youtu.be", "YouTube"), ("soundcloud.com", "SoundCloud"), ("x.com", "X"), ("twitter.com", "X")):
+                    if host == domain or host.endswith(f".{domain}"):
+                        return name, value
+                return host, value
+        return "", ""
+
+    @classmethod
+    def _sound_url_for_record(cls, record) -> str | None:
+        return cls._source_page(record)[1] or None
+
+    def _show_source(self, record) -> None:
+        """Where the sound came from: the open buttons, and the post it was in."""
+        site, url = self._source_page(record)
+        self.open_tiktok_sound.setText(f"Open in {site}" if site else "Open source")
+        self.open_tiktok_sound.setEnabled(bool(url))
+        self.use_phone.setEnabled(site in ("TikTok", "Instagram", "YouTube"))
+        raw = record.raw if record is not None and isinstance(record.raw, dict) else {}
+        post = raw.get("post") if isinstance(raw.get("post"), dict) else {}
+        facts = [f"@{post['author_handle']}" if post.get("author_handle") else str(post.get("author_name") or "")]
+        if post.get("posted_at"):
+            facts.append(short_date(str(post["posted_at"])))
+        numbers = [f"{format_uses(post[key])} {key}" for key in ("views", "likes") if post.get(key)]
+        caption = " ".join(str(post.get("caption") or "").split())
+        if len(caption) > 140:
+            caption = caption[:140].rsplit(" ", 1)[0] + "…"
+        text = "\n".join(part for part in (" · ".join(fact for fact in facts if fact), " · ".join(numbers), caption) if part)
+        self.preview_post.setText(text)
+        self.preview_post.setVisible(bool(text))
 
     def _select_row_for_music_id(self, music_id: str) -> None:
         for row_idx in range(self.table.rowCount()):
@@ -5431,6 +5790,8 @@ class SoundVaultWindow(QMainWindow):
             return
         if self.audio_player.source() != source:
             self.audio_player.setSource(source)
+        elif start_fraction == 0:
+            self.audio_player.setPosition(0)
         if start_fraction:
             duration = self.audio_player.duration()
             if duration > 0:
@@ -5521,6 +5882,13 @@ class SoundVaultWindow(QMainWindow):
         detail = error_string or player_error or "unknown media error"
         self.playback_status.setText(f"Playback error: {detail}")
         self._sync_transport(False)
+        record = self.current_preview_record
+        target = self.vm.play_target_for(record) if record is not None else None
+        if isinstance(target, Path) and str(target) not in self._qt_audio_failed:
+            write_event("gui.qt_audio_failed", target=str(target), error=detail)
+            self._qt_audio_failed.add(str(target))
+            if self._should_use_external_audio(target):
+                self.play_selected_sound()
 
     @staticmethod
     def _format_usage_count(value: int | None) -> str:
@@ -5555,6 +5923,9 @@ class SoundVaultWindow(QMainWindow):
     def open_tiktok_connect(self) -> None:
         TikTokConnectDialog(parent=self).exec()
         self.update_tiktok_status()
+
+    def open_youtube_connect(self) -> None:
+        YouTubeConnectDialog(parent=self).exec()
 
     def open_settings_dialog(self) -> None:
         dialog = SettingsDialog(settings=self.settings, parent=self)
@@ -5880,6 +6251,7 @@ class SoundVaultWindow(QMainWindow):
         # without a full vault rebuild — just refresh the table (the post-transcription
         # rebuild later surfaces transcripts). Avoids two full rebuilds per import.
         self.refresh_table()
+        self._start_sound_reader()  # sound prints and song names for the new ones
         imported = sum(1 for o in outcomes if getattr(o, "status", "") == "ingested")
         duplicates = sum(1 for o in outcomes if getattr(o, "status", "") == "duplicate")
         failures = [o for o in outcomes if getattr(o, "status", "") == "failed"]
@@ -5914,6 +6286,23 @@ class SoundVaultWindow(QMainWindow):
                 box.exec()
                 if box.clickedButton() is connect:
                     self.open_tiktok_connect()
+                return
+            youtube_failures = [o for o in failures if youtube_auth.wants_login(getattr(o, "reason", "") or "")]
+            if youtube_failures:
+                again = youtube_auth.connection_status().connected
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("YouTube wants a login")
+                box.setText(
+                    f"{len(youtube_failures)} YouTube link(s) couldn't be saved. "
+                    + ("YouTube no longer accepts the saved login. Connect it again."
+                       if again else "YouTube asks your network to sign in first. Connect an account, then import again.")
+                )
+                connect = box.addButton("Connect YouTube…", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is connect:
+                    self.open_youtube_connect()
                 return
             # Show every DISTINCT cause, not just the first failure's raw text. A batch
             # commonly fails for two unrelated reasons at once (e.g. yt-dlp's dead TikTok
@@ -6263,202 +6652,72 @@ class SoundVaultWindow(QMainWindow):
         self.statusBar().showMessage("Applied review queue filter", 3000)
 
     def refresh_dedupe_review(self) -> None:
-        previous_group_id = self._selected_duplicate_group_id()
-        self.current_dedupe_groups = self.vm.duplicate_review_groups()
-        self.dedupe_groups_by_id = {group.group_id: group for group in self.current_dedupe_groups}
-        self.dedupe_groups_table.setSortingEnabled(False)
-        self.dedupe_groups_table.setRowCount(len(self.current_dedupe_groups))
-        for row_idx, group in enumerate(self.current_dedupe_groups):
-            values = [group.group_id, f"{group.score:.2f}" if group.score else "—", str(len(group.candidates)), group.reason]
-            for col_idx, value in enumerate(values):
-                table_item = QTableWidgetItem(str(value))
-                table_item.setData(Qt.ItemDataRole.UserRole, group.group_id)
-                if col_idx in (1, 2):
-                    table_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.dedupe_groups_table.setItem(row_idx, col_idx, table_item)
-        self.dedupe_groups_table.setSortingEnabled(True)
-        self.dedupe_groups_table.resizeColumnsToContents()
-        selected_row = -1
-        if previous_group_id:
-            for row_idx in range(self.dedupe_groups_table.rowCount()):
-                item = self.dedupe_groups_table.item(row_idx, 0)
-                if item and item.data(Qt.ItemDataRole.UserRole) == previous_group_id:
-                    selected_row = row_idx
-                    break
-        if selected_row < 0 and self.current_dedupe_groups:
-            selected_row = 0
-        if selected_row >= 0:
-            self.dedupe_groups_table.selectRow(selected_row)
+        busy = self._sound_reader is not None and not self._naming
+        groups = []
+        for group in self.vm.duplicate_review_groups():
+            records = self.vm.db.get_many([str(c.get("music_id") or "") for c in group.candidates])
+            if len(records) > 1:
+                groups.append((group, records))
+        in_use = set(self.vm.favorite_music_ids())
+        for collection in self.vm.library_bins():
+            in_use |= set(self.vm.library_bin_music_ids(collection.id))
+        cards = []
+        for group, records in groups:
+            keep = best_copy(records, used=in_use.__contains__)
+            records.sort(key=lambda r: r.music_id != keep)  # the one to keep comes first
+            reason = group.reason if group.group_id.startswith("print-") else "Marked by hand, or the same name"
+            cards.append((group.group_id, reason, records, keep))
+        if not self.vm.songid.available:
+            status = "Finding copies by their sound needs macOS 14 or newer. Sounds that you mark as duplicates still show here."
+        elif not cards:
+            status = "Reading your sounds. Copies show up here." if busy else "No copies found. New sounds are checked as they come in."
         else:
-            self.dedupe_candidates_table.setRowCount(0)
-            self.clear_preview("Duplicate review complete")
-        self.refresh_dedupe_candidates()
+            count = "1 group" if len(cards) == 1 else f"{len(cards)} groups"
+            status = f"{count} to check. Sound Cache compares the sound itself, so different names don't hide a copy."
+        self.dedupe_view.show_groups(cards, status=status, busy=busy)
+        self.dedupe_view.undo.setVisible(bool(self._undo_keep))
+        self.dedupe_view.set_playing(self.playing_music_id)
 
-    def _selected_duplicate_group_id(self) -> str | None:
-        selected = self.dedupe_groups_table.selectedItems()
-        if not selected:
-            return None
-        row = selected[0].row()
-        group_item = self.dedupe_groups_table.item(row, 0) or selected[0]
-        value = group_item.data(Qt.ItemDataRole.UserRole)
-        return str(value) if value else None
-
-    def _select_duplicate_group(self, group_id: str) -> None:
-        for row_idx in range(self.dedupe_groups_table.rowCount()):
-            item = self.dedupe_groups_table.item(row_idx, 0)
-            if item and item.data(Qt.ItemDataRole.UserRole) == group_id:
-                self.dedupe_groups_table.selectRow(row_idx)
-                self.refresh_dedupe_candidates()
-                return
-
-    def refresh_dedupe_candidates(self) -> None:
-        group_id = self._selected_duplicate_group_id()
-        group = self.dedupe_groups_by_id.get(str(group_id)) if group_id else None
-        candidates = group.candidates if group is not None else ()
-        self.dedupe_candidates_table.blockSignals(True)
-        self.dedupe_candidates_table.setSortingEnabled(False)
-        self.dedupe_candidates_table.setRowCount(len(candidates))
-        for row_idx, candidate in enumerate(candidates):
-            music_id = str(candidate.get("music_id") or "")
-            play_cell = QPushButton("▶")
-            play_cell.setObjectName("rowPlayButton")
-            play_cell.setEnabled(self.vm.duplicate_candidate_play_target(candidate) is not None)
-            play_cell.clicked.connect(lambda _checked=False, row=row_idx: self.play_dedupe_candidate(row))
-            self.dedupe_candidates_table.setCellWidget(row_idx, 0, play_cell)
-            audio_or_folder = candidate.get("local_audio_path") or candidate.get("folder") or ""
-            values = ["", music_id, candidate.get("title") or "", candidate.get("artist") or "", audio_or_folder]
-            for col_idx, value in enumerate(values):
-                table_item = QTableWidgetItem(str(value))
-                table_item.setData(Qt.ItemDataRole.UserRole, {"group_id": group_id, "music_id": music_id, "candidate": candidate})
-                self.dedupe_candidates_table.setItem(row_idx, col_idx, table_item)
-        self.dedupe_candidates_table.setSortingEnabled(True)
-        self.dedupe_candidates_table.blockSignals(False)
-        if candidates:
-            self.dedupe_candidates_table.selectRow(0)
-            self.update_preview_from_dedupe_selection()
-        else:
-            self.clear_preview("Select a duplicate candidate")
-
-    def _selected_duplicate_candidate_payload(self) -> dict | None:
-        selected = self.dedupe_candidates_table.selectedItems()
-        if not selected:
-            return None
-        row = selected[0].row()
-        item = self.dedupe_candidates_table.item(row, 1) or selected[0]
-        payload = item.data(Qt.ItemDataRole.UserRole)
-        return payload if isinstance(payload, dict) else None
-
-    def update_preview_from_dedupe_selection(self) -> None:
-        payload = self._selected_duplicate_candidate_payload()
-        if not payload:
-            return
-        candidate = payload.get("candidate") or {}
-        record = self.vm.duplicate_candidate_preview(candidate)
-        if record is None:
-            self.clear_preview("Duplicate candidate unavailable")
-            return
-        self._show_preview_record(record)
-
-    def play_dedupe_candidate(self, row: int | None = None) -> None:
-        if row is None:
-            selected = self.dedupe_candidates_table.selectedItems()
-            if not selected:
-                return
-            row = selected[0].row()
-        self.dedupe_candidates_table.selectRow(row)
-        self.update_preview_from_dedupe_selection()
-        item = self.dedupe_candidates_table.item(row, 1)
-        payload = item.data(Qt.ItemDataRole.UserRole) if item else None
-        if not isinstance(payload, dict):
-            return
-        candidate = payload.get("candidate") or {}
-        target = self.vm.duplicate_candidate_play_target(candidate)
-        if target is None:
-            self.playback_status.setText("Duplicate candidate has no playable audio")
-            return
-        if self._should_use_external_audio(target):
-            if self._is_external_audio_playing() and self.external_audio_target == target:
-                self.pause_playback()
-                return
-            if self.audio_player is not None:
-                self.audio_player.stop()
-            if self._play_external_audio(target):
-                self._sync_transport(True)
-                return
-        if self._ensure_audio_player():
-            self.audio_player.setSource(self._playback_source_for(target))
-            self.audio_player.play()
-            self.playback_status.setText(f"Playing duplicate candidate {candidate.get('music_id')}")
-
-    def record_selected_duplicate_decision(self, decision: str) -> None:
-        group_id = self._selected_duplicate_group_id()
-        group = self.dedupe_groups_by_id.get(str(group_id)) if group_id else None
-        if group is None:
-            self.statusBar().showMessage("No duplicate group selected", 2500)
-            return
-        candidate_ids = [str(candidate.get("music_id") or "") for candidate in group.candidates if candidate.get("music_id")]
-        selected = self.dedupe_candidates_table.selectedItems()
-        keep_music_id = ""
-        if selected:
-            item = self.dedupe_candidates_table.item(selected[0].row(), 1) or selected[0]
-            payload = item.data(Qt.ItemDataRole.UserRole)
-            if isinstance(payload, dict):
-                keep_music_id = str(payload.get("music_id") or "")
-        if decision == "duplicates" and not keep_music_id:
-            self.statusBar().showMessage("Select the keeper row before marking duplicates", 3000)
-            return
-        duplicate_music_ids = [music_id for music_id in candidate_ids if music_id != keep_music_id] if decision == "duplicates" else []
-        self.vm.record_duplicate_decision(
-            group_id=group.group_id,
-            decision=decision,
-            keep_music_id=keep_music_id,
-            duplicate_music_ids=duplicate_music_ids,
-            notes="Reviewed in Duplicate Review page.",
-        )
-        self.statusBar().showMessage(f"Recorded duplicate review: {decision}; removed group from queue", 3000)
+    def check_duplicates(self) -> None:
+        self.vm.forget_relations()
+        self._start_sound_reader()
         self.refresh_dedupe_review()
 
-    def quarantine_selected_duplicates(self) -> None:
-        group_id = self._selected_duplicate_group_id()
-        group = self.dedupe_groups_by_id.get(str(group_id)) if group_id else None
-        if group is None:
-            self.statusBar().showMessage("No duplicate group selected", 2500)
+    def play_duplicate(self, music_id: str) -> None:
+        self._show_preview_record(self.vm.preview_for(music_id))
+        self.play_selected_sound()
+
+    def keep_duplicate(self, group_id: str, keep: str, others: list[str]) -> None:
+        self.pause_playback()
+        self._flush_user_notes()
+        try:
+            self._undo_keep = self.vm.keep_one(group_id=group_id, keep=keep, others=others)
+        except (OSError, KeyError, ValueError) as exc:
+            write_event("gui.keep_duplicate_failed", group_id=group_id, **exception_fields(exc))
+            QMessageBox.warning(self, "Nothing was archived", str(exc))
             return
-        selected = self.dedupe_candidates_table.selectedItems()
-        if not selected:
-            self.statusBar().showMessage("Select the keeper row before quarantining duplicates", 3000)
+        self.clear_preview("Select a sound")
+        self._after_duplicate(f"Archived {len(self._undo_keep)}. Undo brings it back." if self._undo_keep else "Nothing to archive.")
+
+    def not_duplicates(self, group_id: str) -> None:
+        self.vm.record_duplicate_decision(group_id=group_id, decision="not_duplicates")
+        self._after_duplicate("Left as they are.")
+
+    def undo_keep_duplicate(self) -> None:
+        entries, self._undo_keep = self._undo_keep, []
+        try:
+            self.vm.undo_keep_one(entries)
+        except OSError as exc:
+            self._undo_keep = entries
+            QMessageBox.warning(self, "Could not undo", str(exc))
             return
-        item = self.dedupe_candidates_table.item(selected[0].row(), 1) or selected[0]
-        payload = item.data(Qt.ItemDataRole.UserRole)
-        keep_music_id = str(payload.get("music_id") or "") if isinstance(payload, dict) else ""
-        duplicate_music_ids = [
-            str(candidate.get("music_id") or "")
-            for candidate in group.candidates
-            if candidate.get("music_id") and str(candidate.get("music_id")) != keep_music_id
-        ]
-        if not keep_music_id or not duplicate_music_ids:
-            self.statusBar().showMessage("Need one keeper and at least one duplicate candidate", 3000)
-            return
-        response = QMessageBox.question(
-            self,
-            "Quarantine duplicate folders?",
-            "The selected row is the keeper and stays in the Sound Cache. "
-            "Only the other candidate folders in this group are moved into reports/duplicate-quarantine, "
-            "so the action is reversible. "
-            f"Keep {keep_music_id} and quarantine {len(duplicate_music_ids)} duplicate folder(s)?",
-        )
-        if response != QMessageBox.StandardButton.Yes:
-            return
-        result = self.vm.quarantine_duplicate_candidates(
-            group_id=group.group_id,
-            keep_music_id=keep_music_id,
-            duplicate_music_ids=duplicate_music_ids,
-        )
-        moved = len(result.get("moved") or [])
-        skipped = len(result.get("skipped") or [])
-        self.statusBar().showMessage(f"Quarantined {moved} duplicate folder(s); skipped {skipped}", 5000)
+        self._after_duplicate("Brought back.")
+
+    def _after_duplicate(self, message: str) -> None:
+        self.statusBar().showMessage(message, 6000)
         self.refresh_dedupe_review()
-        self.rebuild_index()
+        self.refresh_table()
+        self._update_sidebar_counts()
 
     def refresh_worker_status(self) -> None:
         rows = self.vm.archive_health_rows()
@@ -6567,16 +6826,16 @@ class SoundVaultWindow(QMainWindow):
         if count == 0:
             QMessageBox.information(
                 self, "Nothing to re-enrich",
-                "Every sound with a TikTok URL already has artist, artwork, and popularity. ✨",
+                "Every sound with a link already has an artist, artwork and numbers.",
             )
             return
         cap = min(count, 50)
         choice = QMessageBox.question(
             self,
             "Re-enrich incomplete sounds",
-            f"{count:,} sound(s) are missing artist, artwork, or popularity.\n\n"
-            f"Re-scrape metadata for the first {cap} now? Each opens an authenticated "
-            f"browser briefly (no audio re-download). Existing audio is untouched.",
+            f"{count:,} sounds have no artist, artwork or numbers.\n\n"
+            f"Get the details for the first {cap} now? Sound Cache opens the page of each one for a moment, "
+            f"with your login where the site needs it. Your audio stays as it is.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
         )
         if choice != QMessageBox.StandardButton.Ok:
@@ -6780,6 +7039,21 @@ class SoundVaultWindow(QMainWindow):
             self.download_and_import()
 
 
+def _with_installed_fonts(stylesheet: str) -> str:
+    """Drop font families this Mac does not have from the font lists. Qt skips them anyway,
+    but looking for a missing one costs about 0.3 s at launch."""
+    from PySide6.QtGui import QFontDatabase
+
+    installed = set(QFontDatabase.families())
+
+    def keep(match: "re.Match[str]") -> str:
+        names = [name.strip() for name in match.group(1).split(",")]
+        found = [name for name in names if name.strip('"') in installed]
+        return f"font-family: {', '.join(found or names)};"
+
+    return re.sub(r"font-family:([^;]+);", keep, stylesheet)
+
+
 STYLESHEET = """
 /* ============================================================
    SOUND CACHE — LIQUID CHROME DESIGN SYSTEM v3
@@ -6844,6 +7118,25 @@ QMainWindow, QWidget {
 /* Title typography */
 #vaultPath { font-size: 12px; color: #c5b3e6; background: transparent; }
 #title { font-family: "Unbounded", "Quicksand", sans-serif; font-size: 22px; font-weight: 700; color: #fbedff; letter-spacing: -0.01em; background: transparent; }
+#songCard, #groupCard { background: #150a33; border: 1px solid #2a1758; border-radius: 14px; }
+#cardHeading { color: #66ecff; font-size: 11px; font-weight: 700; background: transparent; }
+#songTitle { font-size: 15px; font-weight: 700; color: #fbedff; background: transparent; }
+#songArtist { font-size: 12px; color: #c5b3e6; background: transparent; }
+#songLink, #askSong { padding: 6px 4px; text-align: center; }
+#songNote { font-size: 12px; color: #c5b3e6; background: transparent; }
+#pageNote { font-size: 13px; color: #c5b3e6; background: transparent; }
+#relatedRow { background: transparent; border: none; border-radius: 10px; }
+#relatedRow:hover, #relatedRow:focus { background: transparent; border: none; border-left: 2px solid #66ecff; border-radius: 0; }
+#relatedName { font-size: 13px; font-weight: 600; color: #fbedff; background: transparent; }
+#relatedKind { font-size: 11px; color: #a993d6; background: transparent; }
+QRadioButton { background: transparent; }
+QRadioButton::indicator { width: 14px; height: 14px; border-radius: 9px; border: 2px solid #6a4fb0; background: transparent; }
+QRadioButton::indicator:hover, QRadioButton:focus::indicator { border-color: #66ecff; }
+QRadioButton::indicator:checked { border-color: #ff6ad5; background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+    stop:0 #ff6ad5, stop:0.5 #ff6ad5, stop:0.6 transparent, stop:1 transparent); }
+QScrollArea#cardScroll, QScrollArea#cardScroll > QWidget#qt_scrollarea_viewport { background: transparent; border: none; }
+#shortcutGroup { color: #66ecff; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; background: transparent; }
+#keyCap { background: #1d1042; border: 1px solid #3a2470; border-radius: 6px; padding: 3px 8px; min-width: 34px; font-size: 12px; font-weight: 600; color: #fbedff; }
 #sectionTitle { font-family: "Quicksand", sans-serif; font-size: 14px; font-weight: 600; color: #fbedff; background: transparent; }
 #previewTitle { font-family: "Quicksand", sans-serif; font-size: 20px; font-weight: 700; color: #fbedff; background: transparent; }
 #previewArtist { font-family: "Quicksand", sans-serif; font-size: 13px; color: #c5b3e6; background: transparent; }
@@ -6919,16 +7212,6 @@ QMainWindow, QWidget {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
         stop:0 #66ecff, stop:0.55 #b793ff, stop:1 #ff6ad5);
 }
-
-/* "Open in Spotify" — only shown for sounds with a captured Spotify link */
-#spotifyButton {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #1ed760, stop:1 #1db954);
-    color: #06210f;
-    font-weight: 700;
-    border: 1px solid #18a449;
-    border-top: 1px solid #4ff08a;
-}
-#spotifyButton:hover { background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #28e06b, stop:1 #1ec45e); }
 
 /* Right inspector */
 #preview {

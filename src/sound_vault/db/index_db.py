@@ -5,8 +5,10 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from sys import intern
+from threading import RLock
 
-from sound_vault.vault.indexer import AssociatedVideo, SoundRecord
+from sound_vault.vault.indexer import SoundRecord
 
 
 @dataclass(frozen=True)
@@ -15,92 +17,8 @@ class IndexStats:
     approved_sounds: int
 
 
+MAX_RESULTS = 50_000
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
-
-
-# --- cache-fidelity serialization (raw JSON + evidence/associated-video tuples) ---
-def _dump_raw(raw: dict) -> str:
-    try:
-        return json.dumps(raw or {}, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return "{}"
-
-
-def _load_raw(text: str | None) -> dict:
-    if not text:
-        return {}
-    try:
-        data = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _dump_paths(paths) -> str:
-    return json.dumps([str(p) for p in paths], ensure_ascii=False)
-
-
-def _load_paths(text: str | None) -> tuple[Path, ...]:
-    if not text:
-        return ()
-    try:
-        data = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
-        return ()
-    if not isinstance(data, list):
-        return ()
-    return tuple(Path(str(p)) for p in data if p)
-
-
-def _dump_videos(videos) -> str:
-    return json.dumps(
-        [
-            {
-                "rank": v.rank,
-                "video_id": v.video_id,
-                "author_handle": v.author_handle,
-                "video_url": v.video_url,
-                "description": v.description,
-                "video_path": str(v.video_path) if v.video_path else None,
-                "screenshot_path": str(v.screenshot_path) if v.screenshot_path else None,
-                "page_title": v.page_title,
-                "captured_at": v.captured_at,
-                "download_bytes": v.download_bytes,
-            }
-            for v in videos
-        ],
-        ensure_ascii=False,
-    )
-
-
-def _load_videos(text: str | None) -> tuple[AssociatedVideo, ...]:
-    if not text:
-        return ()
-    try:
-        data = json.loads(text)
-    except (TypeError, json.JSONDecodeError):
-        return ()
-    if not isinstance(data, list):
-        return ()
-    videos: list[AssociatedVideo] = []
-    for entry in data:
-        if not isinstance(entry, dict):
-            continue
-        videos.append(
-            AssociatedVideo(
-                rank=int(entry.get("rank") or 0),
-                video_id=str(entry.get("video_id") or ""),
-                author_handle=str(entry.get("author_handle") or ""),
-                video_url=str(entry.get("video_url") or ""),
-                description=str(entry.get("description") or ""),
-                video_path=Path(entry["video_path"]) if entry.get("video_path") else None,
-                screenshot_path=Path(entry["screenshot_path"]) if entry.get("screenshot_path") else None,
-                page_title=str(entry.get("page_title") or ""),
-                captured_at=str(entry.get("captured_at") or ""),
-                download_bytes=entry.get("download_bytes"),
-            )
-        )
-    return tuple(videos)
 
 
 # Column order shared by rebuild() and upsert() so they never drift apart.
@@ -111,10 +29,11 @@ _COLUMNS = (
     "vault_version", "canonical_url", "source_music_url", "music_page_title",
     "video_manifest_captured_at", "transcript_text", "transcript_language",
     "transcript_path", "duration_seconds", "user_notes", "search_text",
-    "raw_json", "evidence_paths", "associated_videos", "bpm", "waveform_path",
+    "raw_json", "evidence_paths", "associated_videos", "bpm", "waveform_path", "hashtags",
+    "fingerprint",
 )
 
-# Columns selected for read (everything except search_text), in _row_to_record order.
+# Columns selected for read (everything except search_text and fingerprint), in _row_to_record order.
 _READ_COLUMNS = (
     "music_id", "title", "artist", "tags", "status", "associated_video_count",
     "added_at", "packaged_at", "folder_path", "local_audio_path", "artwork_path",
@@ -122,10 +41,13 @@ _READ_COLUMNS = (
     "canonical_url", "source_music_url", "music_page_title", "video_manifest_captured_at",
     "transcript_text", "transcript_language", "transcript_path", "duration_seconds",
     "user_notes", "raw_json", "evidence_paths", "associated_videos", "bpm", "waveform_path",
+    "hashtags",
 )
 
 
-def _record_values(record: SoundRecord) -> tuple:
+def _record_values(record: SoundRecord, fingerprint: str = "") -> tuple:
+    evidence_image_count = len(record.evidence_images)
+    raw_json, evidence_paths, associated_videos = record.packed()
     return (
         record.music_id,
         record.title,
@@ -138,7 +60,7 @@ def _record_values(record: SoundRecord) -> tuple:
         str(record.folder_path) if record.folder_path else "",
         str(record.local_audio_path) if record.local_audio_path else "",
         str(record.artwork_path) if record.artwork_path else "",
-        len(record.evidence_images),
+        evidence_image_count,
         record.usage_count,
         record.source_provider,
         record.source_confidence,
@@ -153,16 +75,21 @@ def _record_values(record: SoundRecord) -> tuple:
         record.duration_seconds,
         record.user_notes,
         record.search_text,
-        _dump_raw(record.raw),
-        _dump_paths(record.evidence_images),
-        _dump_videos(record.associated_videos),
+        raw_json,
+        evidence_paths,
+        associated_videos,
         record.bpm,
         str(record.waveform_path) if record.waveform_path else "",
+        json.dumps(record.hashtags, ensure_ascii=False) if record.hashtags else "",
+        fingerprint,
     )
 
 
 class IndexDatabase:
     def __init__(self, path: Path) -> None:
+        self.write_lock = RLock()
+        # Sounds written since a scan last cleared this: what the scan read of them may be old.
+        self.written_ids: set[str] = set()
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -171,8 +98,9 @@ class IndexDatabase:
             self._reset_cache_file()
             self._ensure_schema()
 
-    def rebuild(self, records: list[SoundRecord]) -> None:
+    def rebuild(self, records: list[SoundRecord], fingerprints: dict[str, str] | None = None) -> None:
         deduped = {record.music_id: record for record in records}
+        fingerprints = fingerprints or {}
         with self._connect() as db:
             try:
                 db.execute("BEGIN IMMEDIATE")
@@ -180,7 +108,7 @@ class IndexDatabase:
                 db.execute("DROP TABLE IF EXISTS sounds_search_rebuild")
                 self._create_sounds_table(db, "sounds_rebuild")
                 self._create_search_table(db, "sounds_search_rebuild")
-                self._insert_records(db, "sounds_rebuild", list(deduped.values()))
+                self._insert_records(db, "sounds_rebuild", list(deduped.values()), fingerprints)
                 self._insert_search_records(db, "sounds_search_rebuild", list(deduped.values()))
                 db.execute("DROP TABLE sounds")
                 db.execute("DROP TABLE IF EXISTS sounds_search")
@@ -199,7 +127,13 @@ class IndexDatabase:
         """Insert or update a single sound without rebuilding the whole cache."""
         self.upsert_many([record])
 
-    def upsert_many(self, records: list[SoundRecord]) -> None:
+    def fingerprints(self) -> dict[str, str]:
+        """music_id -> folder fingerprint from the last scan ("" = read the folder again)."""
+        with self._connect() as db:
+            return dict(db.execute("SELECT music_id, fingerprint FROM sounds").fetchall())
+
+    def upsert_many(self, records: list[SoundRecord], fingerprints: dict[str, str] | None = None) -> None:
+        """Without ``fingerprints`` the rows are read from disk again on the next update."""
         deduped = {record.music_id: record for record in records}
         if not deduped:
             return
@@ -209,24 +143,32 @@ class IndexDatabase:
             f"INSERT INTO sounds ({', '.join(_COLUMNS)}) VALUES ({placeholders}) "
             f"ON CONFLICT(music_id) DO UPDATE SET {update_clause}"
         )
-        with self._connect() as db:
-            for record in deduped.values():
-                db.execute(sql, _record_values(record))
-                # keep the standalone FTS5 table in sync (delete-then-insert)
-                db.execute("DELETE FROM sounds_search WHERE music_id = ?", (record.music_id,))
-                db.execute(
-                    "INSERT INTO sounds_search (music_id, search_text) VALUES (?, ?)",
-                    (record.music_id, record.search_text),
-                )
+        fingerprints = fingerprints or {}
+        with self.write_lock, self._connect() as db:
+            self.written_ids |= deduped.keys()
+            db.executemany(
+                sql, (_record_values(record, fingerprints.get(record.music_id, "")) for record in deduped.values())
+            )
+            # keep the standalone FTS5 table in sync (delete-then-insert)
+            self._delete_ids(db, "sounds_search", list(deduped))
+            self._insert_search_records(db, "sounds_search", list(deduped.values()))
             db.commit()
+
+    @staticmethod
+    def _delete_ids(db: sqlite3.Connection, table_name: str, ids: list[str]) -> None:
+        # In chunks: the search table has no index on music_id, so each statement reads it all.
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            db.execute(f"DELETE FROM {table_name} WHERE music_id IN ({', '.join('?' for _ in chunk)})", chunk)
 
     def delete_many(self, music_ids: list[str]) -> None:
         ids = [mid for mid in music_ids if mid]
         if not ids:
             return
-        with self._connect() as db:
-            db.executemany("DELETE FROM sounds WHERE music_id = ?", [(mid,) for mid in ids])
-            db.executemany("DELETE FROM sounds_search WHERE music_id = ?", [(mid,) for mid in ids])
+        with self.write_lock, self._connect() as db:
+            self.written_ids.update(ids)
+            self._delete_ids(db, "sounds", ids)
+            self._delete_ids(db, "sounds_search", ids)
             db.commit()
 
     def _insert_records(
@@ -234,11 +176,12 @@ class IndexDatabase:
         db: sqlite3.Connection,
         table_name: str,
         records: list[SoundRecord],
+        fingerprints: dict[str, str],
     ) -> None:
         placeholders = ", ".join("?" for _ in _COLUMNS)
         db.executemany(
             f"INSERT INTO {table_name} ({', '.join(_COLUMNS)}) VALUES ({placeholders})",
-            [_record_values(record) for record in records],
+            (_record_values(record, fingerprints.get(record.music_id, "")) for record in records),
         )
 
     def _insert_search_records(
@@ -249,7 +192,7 @@ class IndexDatabase:
     ) -> None:
         db.executemany(
             f"INSERT INTO {table_name} (music_id, search_text) VALUES (?, ?)",
-            [(record.music_id, record.search_text) for record in records],
+            ((record.music_id, record.search_text) for record in records),
         )
 
     def _select_columns(self, prefix: str = "sounds.") -> str:
@@ -262,15 +205,21 @@ class IndexDatabase:
             rows = db.execute(sql, params).fetchall()
         return [self._row_to_record(row) for row in rows]
 
-    def search_ids(self, query: str, **filters) -> list[str]:
-        """Just the music IDs ``search`` would return, in the same order.
+    def search_ids(self, query: str, *, ordered: bool = True, **filters) -> list[str]:
+        """Just the music IDs ``search`` would return, in the same order. A caller that
+        sorts the rows itself passes ``ordered=False``, which skips the sort here.
 
         Decoding a full row (three JSON blobs + paths) costs ~80 µs; for a 20k-row
         library that is most of a refresh. Callers with an in-memory record cache (the
         view model) use this and only decode the IDs they don't have."""
-        sql, params = self._search_sql("sounds.music_id", query, **filters)
         with self._connect() as db:
-            return [str(row[0]) for row in db.execute(sql, params).fetchall()]
+            if not ordered:
+                sql, params = self._search_sql("sounds.music_id", query, ordered=False, **filters)
+                rows = db.execute(sql, params).fetchall()
+                if len(rows) < MAX_RESULTS:  # past the limit, the order decides which rows are kept
+                    return [row[0] for row in rows]
+            sql, params = self._search_sql("sounds.music_id", query, **filters)
+            return [row[0] for row in db.execute(sql, params).fetchall()]
 
     def get_many(self, music_ids: list[str]) -> list[SoundRecord]:
         """Full records for ``music_ids`` (any order; missing IDs are skipped)."""
@@ -290,6 +239,7 @@ class IndexDatabase:
         query: str,
         *,
         limit: int | None = None,
+        ordered: bool = True,
         duration_filter: str = "all",
         media_filter: str = "all",
         status_filter: str = "all",
@@ -299,7 +249,7 @@ class IndexDatabase:
         if limit is not None:
             limit = max(1, min(int(limit), 10000))
         else:
-            limit = 50000
+            limit = MAX_RESULTS
         fts_query = self._fts_query(normalized)
         sql = f"SELECT {columns} FROM sounds"
         clauses: list[str] = []
@@ -337,6 +287,11 @@ class IndexDatabase:
                 "AND COALESCE(sounds.transcript_path, '') = '' "
                 "AND COALESCE(sounds.local_audio_path, '') != ''"
             )
+        elif media_filter == "has_song":
+            clauses.append(
+                """(sounds.raw_json LIKE '%"match": "full"%' OR sounds.raw_json LIKE '%"match": "part"%'"""
+                """ OR sounds.raw_json LIKE '%"spotify_url": "https://open.spotify.com/track/%')"""
+            )
         elif media_filter == "has_videos":
             clauses.append("sounds.associated_video_count > 0")
         elif media_filter == "missing_videos":
@@ -360,6 +315,8 @@ class IndexDatabase:
             clauses.append("sounds.usage_count IS NOT NULL AND sounds.usage_count >= 1000000")
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
+        if not ordered:
+            return f"{sql} LIMIT ?", (*params_list, limit)
         sql += """
             ORDER BY COALESCE(NULLIF(sounds.packaged_at, ''), NULLIF(sounds.added_at, ''), sounds.title) DESC,
                      sounds.title COLLATE NOCASE
@@ -376,12 +333,13 @@ class IndexDatabase:
 
     def update_user_notes(self, music_id: str, notes: str) -> bool:
         """Set a sound's user notes + refresh its search row so notes are searchable."""
-        record = self.get(music_id)
-        if record is None:
-            return False
         from dataclasses import replace
 
-        self.upsert(replace(record, user_notes=notes))
+        with self.write_lock:
+            record = self.get(music_id)
+            if record is None:
+                return False
+            self.upsert(replace(record, user_notes=notes))
         return True
 
     def count_usage_at_least(self, threshold: int) -> int:
@@ -401,38 +359,42 @@ class IndexDatabase:
             return None
         return self._row_to_record(rows[0])
 
-    def _row_to_record(self, row: sqlite3.Row | tuple) -> SoundRecord:
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row | tuple) -> SoundRecord:
+        def path(value: str | None) -> Path | None:
+            return Path(value) if value else None
+
+        # intern(): these hold a handful of values across the library, so share the strings.
         return SoundRecord(
             music_id=str(row[0]),
             title=str(row[1] or ""),
             artist=str(row[2] or ""),
-            tags=tuple(tag for tag in str(row[3] or "").split(",") if tag),
-            status=str(row[4] or "unreviewed"),
+            tags=tuple(intern(tag) for tag in str(row[3] or "").split(",") if tag),
+            status=intern(str(row[4] or "unreviewed")),
             associated_video_count=int(row[5] or 0),
             added_at=str(row[6] or ""),
             packaged_at=str(row[7] or ""),
-            folder_path=Path(str(row[8])) if row[8] else None,
-            local_audio_path=Path(str(row[9])) if row[9] else None,
-            artwork_path=Path(str(row[10])) if row[10] else None,
+            folder_path=path(row[8]),
+            local_audio_path=path(row[9]),
+            artwork_path=path(row[10]),
             usage_count=int(row[11]) if row[11] is not None else None,
-            source_provider=str(row[12] or ""),
-            source_confidence=str(row[13] or ""),
-            vault_version=str(row[14] or ""),
+            source_provider=intern(str(row[12] or "")),
+            source_confidence=intern(str(row[13] or "")),
+            vault_version=intern(str(row[14] or "")),
             canonical_url=str(row[15] or ""),
             source_music_url=str(row[16] or ""),
             music_page_title=str(row[17] or ""),
             video_manifest_captured_at=str(row[18] or ""),
             transcript_text=str(row[19] or ""),
-            transcript_language=str(row[20] or ""),
-            transcript_path=Path(str(row[21])) if row[21] else None,
+            transcript_language=intern(str(row[20] or "")),
+            transcript_path=path(row[21]),
             duration_seconds=float(row[22]) if row[22] is not None else None,
-            user_notes=str(row[23] or "") if len(row) > 23 else "",
-            raw=_load_raw(row[24] if len(row) > 24 else None),
-            evidence_images=_load_paths(row[25] if len(row) > 25 else None),
-            associated_videos=_load_videos(row[26] if len(row) > 26 else None),
-            bpm=float(row[27]) if len(row) > 27 and row[27] is not None else None,
-            waveform_path=Path(str(row[28])) if len(row) > 28 and row[28] else None,
-        )
+            user_notes=str(row[23] or ""),
+            raw={},  # packed below
+            bpm=float(row[27]) if row[27] is not None else None,
+            waveform_path=path(row[28]),
+            hashtags=tuple(json.loads(row[29])) if row[29] else (),
+        ).pack((row[24] or "", row[25] or "", row[26] or ""))
 
     def stats(self) -> IndexStats:
         with self._connect() as db:
@@ -523,6 +485,8 @@ class IndexDatabase:
                 "associated_videos": "ALTER TABLE sounds ADD COLUMN associated_videos TEXT NOT NULL DEFAULT ''",
                 "bpm": "ALTER TABLE sounds ADD COLUMN bpm REAL",
                 "waveform_path": "ALTER TABLE sounds ADD COLUMN waveform_path TEXT NOT NULL DEFAULT ''",
+                "hashtags": "ALTER TABLE sounds ADD COLUMN hashtags TEXT NOT NULL DEFAULT ''",
+                "fingerprint": "ALTER TABLE sounds ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''",
             }
             for column, statement in migrations.items():
                 if column not in columns:
@@ -600,7 +564,9 @@ class IndexDatabase:
                     evidence_paths TEXT NOT NULL DEFAULT '',
                     associated_videos TEXT NOT NULL DEFAULT '',
                     bpm REAL,
-                    waveform_path TEXT NOT NULL DEFAULT ''
+                    waveform_path TEXT NOT NULL DEFAULT '',
+                    hashtags TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL DEFAULT ''
                 )
                 """
         )

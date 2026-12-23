@@ -9,7 +9,7 @@ import sys
 import threading
 from typing import Any, Callable
 
-from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
+from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient, update_json
 from sound_vault.workers.result import WorkerRunResult, write_worker_run
 
 
@@ -568,26 +568,26 @@ def transcribe_sound_folder(
         {"engine": engine, "model": model, "language": language, "text": text, "created_at": _now()},
     )
 
-    metadata["speech_transcript_v2"] = {"text": text, "language": language, "model": model, "engine": engine}
-    paths = metadata.setdefault("paths", {})
-    if isinstance(paths, dict):
-        # Store vault-relative (like package_sound) so the path survives a vault
-        # move/remount; the indexer rebases it back to absolute on read.
-        try:
-            paths["transcript"] = str(transcript_path.relative_to(folder.parent.parent))
-        except ValueError:
-            paths["transcript"] = str(transcript_path)
-    transcription = metadata.setdefault("transcription", {})
-    if isinstance(transcription, dict):
-        transcription["local"] = {
-            "status": "ok" if text else "empty",
-            "engine": engine,
-            "model": model,
-            "has_text": bool(text),
-            "updated_at": _now(),
-        }
-    audit = metadata.setdefault("audit", {})
-    if isinstance(audit, dict):
-        audit["missing_transcript"] = not text
-    atomic_write_json(meta_path, metadata)
+    with update_json(meta_path) as metadata:  # the file as it is now, not as it was before listening
+        metadata["speech_transcript_v2"] = {"text": text, "language": language, "model": model, "engine": engine}
+        paths = metadata.setdefault("paths", {})
+        if isinstance(paths, dict):
+            # Store vault-relative (like package_sound) so the path survives a vault
+            # move/remount; the indexer rebases it back to absolute on read.
+            try:
+                paths["transcript"] = str(transcript_path.relative_to(folder.parent.parent))
+            except ValueError:
+                paths["transcript"] = str(transcript_path)
+        transcription = metadata.setdefault("transcription", {})
+        if isinstance(transcription, dict):
+            transcription["local"] = {
+                "status": "ok" if text else "empty",
+                "engine": engine,
+                "model": model,
+                "has_text": bool(text),
+                "updated_at": _now(),
+            }
+        audit = metadata.setdefault("audit", {})
+        if isinstance(audit, dict):
+            audit["missing_transcript"] = not text
     return {"status": "ok" if text else "empty", "has_text": bool(text)}

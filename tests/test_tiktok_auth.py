@@ -30,7 +30,7 @@ def test_status_connected_with_session_cookie(tmp_path):
     assert st.connected is True
     assert st.days_left == 30
     assert st.expiring_soon is False
-    assert "active" in st.headline.lower()
+    assert "active" in st.reason.lower()
 
 
 def test_status_expiring_soon(tmp_path):

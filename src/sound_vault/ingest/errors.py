@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sound_vault.ingest.youtube_auth import wants_login
+
 
 @dataclass(frozen=True)
 class FriendlyFailure:
@@ -54,10 +56,11 @@ _TRANSIENT = (
 )
 
 _UNAVAILABLE_MSG = (
-    "No longer available on TikTok — it may be private, deleted, or region-locked. "
+    "No longer available. It may be private, deleted, or region-locked. "
     "Right-click ▸ Open in browser to check."
 )
-_TRANSIENT_MSG = "Couldn’t reach TikTok right now (temporary) — try Download & import again."
+_TRANSIENT_MSG = "No answer right now (temporary). Try Download & import again."
+_YOUTUBE_LOGIN_MSG = "YouTube wants a login from your network. Connect YouTube in the Vault menu, then import again."
 _GENERIC_MSG = "Import failed — right-click ▸ Copy error for details, or Open in browser to check the link."
 
 
@@ -66,6 +69,8 @@ def humanize_failure(raw: str) -> FriendlyFailure:
     text = (raw or "").lower()
     if not text.strip():
         return FriendlyFailure("Import failed.", False)
+    if wants_login(text):
+        return FriendlyFailure(_YOUTUBE_LOGIN_MSG, False)
     if any(marker in text for marker in _UNAVAILABLE):
         return FriendlyFailure(_UNAVAILABLE_MSG, True)
     if any(marker in text for marker in _TRANSIENT):

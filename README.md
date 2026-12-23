@@ -42,6 +42,9 @@ If you paired before November 2026, create a new pairing code and scan the new Q
 - Searches title, artist, tags and music ID too.
 - Sorts by most used, recently cached, title or BPM (beats per minute).
 - Shows a waveform for each sound. Click anywhere on it to play from there.
+- Names the song in a sound with Shazam, shows where your clip starts in it, and links to Apple Music, Spotify, YouTube and SoundCloud. Needs macOS 14.
+- Finds copies by comparing the sound itself, also when their names differ. You choose which one to keep. Needs macOS 14.
+- Shows a code that opens a sound on your phone, ready to use in TikTok, Instagram or YouTube.
 - Groups sounds into Favorites and sorting bins (your own collections).
 - Lets you drag a sound into Premiere Pro, DaVinci Resolve or CapCut.
 - Keeps everything as normal files that you can open in Finder.
@@ -54,19 +57,21 @@ If you paired before November 2026, create a new pairing code and scan the new Q
 | --- | --- | --- |
 | TikTok | Video posts, photo posts and short links | The same links, plus sound pages. It can trace a video back to the full sound it used. |
 | Instagram | No | Audio from public Reels and video posts |
-| YouTube | No | Videos and Shorts. YouTube sometimes refuses, so try again later. |
+| YouTube | No | Videos and Shorts. YouTube asks some networks to sign in first. Then connect an account in the **Vault** menu. |
 
 The browser tool works on iPhone, Android and computers. It gives you files for creators' own sounds. For commercial songs it gives you Spotify and Apple Music links.
 
 ## Privacy
 
-Your sounds, notes and TikTok login stay on your Mac. There is no Sound Cache account.
+Your sounds, notes, and TikTok and YouTube logins stay on your Mac. There is no Sound Cache account.
 
 **Phone sharing.** Your iPhone sends a link to a small server, called the relay. It never sends audio.
 
 - The relay stores the link, where it came from and any note sent with it.
 - It deletes them when your Mac picks them up. A link that is not picked up expires after 30 days.
 - It stores your pairing code only as a hash (a scrambled form). The pairing expires after 30 days without your Mac checking in.
+
+**Shazam.** When you ask for the name of a song, Shazam, a service of Apple, gets a sound print of a few seconds. It does not get the audio. Naming the whole library is off unless you turn on **Name songs with Shazam** in **Settings**. Finding copies happens on your Mac and sends nothing.
 
 **Leaderboard. This is off unless you turn it on.** If you turn it on, the app sends the ID, platform, title and artist of each sound you save to a public "most saved" list. The server keeps these with the time of the save. It sends no account, file path or pairing code. The setting is **Share my saves on the public leaderboard**, in **Settings**. In version 0.5.0 and earlier it was on unless you turned it off.
 
@@ -84,6 +89,9 @@ No, the app is only for Mac. The [browser tool](https://soundcache.io/get/) work
 
 **Why does it need my TikTok login?**
 TikTok only shows sound pages to people who are logged in. The login is stored on your Mac.
+
+**Why would I connect YouTube?**
+YouTube asks some networks to sign in before it plays anything. If your imports fail with that message, connect a spare account: YouTube can limit an account that is used for downloads. The login is stored on your Mac and used only when YouTube asks for it.
 
 **Can I use a saved sound in my own video?**
 Saving a file does not give you permission to publish it. Ask the creator or license the track first.
@@ -106,6 +114,12 @@ pip install -e ".[gui,ingest]"            # GUI + on-device transcription + yt-d
 sound-vault                               # launch the desktop app
 # in-app: Settings -> Create pairing code -> Pair iPhone -> Connect TikTok
 ```
+
+Song names and the search for copies need one more step on macOS 14 or later: run
+`packaging/build_songid.sh`. The search for copies then works. Song names work only in the
+released app, because Apple ties Shazam to our App ID. To use Shazam in your own version, make an
+App ID with the ShazamKit service in your Apple Developer account and put it in
+`native/songid/Info.plist`.
 
 > **You need an active TikTok session.** TikTok serves a sound's audio only to a
 > logged-in browser. Run **Connect TikTok** once. The app keeps the login on your

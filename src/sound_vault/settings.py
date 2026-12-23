@@ -222,6 +222,14 @@ class AppSettings:
         self._data["leaderboard_opt_in"] = bool(enabled)
         self._write()
 
+    def name_songs_enabled(self) -> bool:
+        """Ask Shazam about every sound. Off until the user turns it on: it sends sound prints to Apple."""
+        return bool(self._data.get("name_songs", False))
+
+    def set_name_songs_enabled(self, enabled: bool) -> None:
+        self._data["name_songs"] = bool(enabled)
+        self._write()
+
     def table_layout(self, table_name: str) -> bytes | None:
         layouts = self._data.get("table_layouts")
         if not isinstance(layouts, dict):

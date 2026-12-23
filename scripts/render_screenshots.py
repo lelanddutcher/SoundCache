@@ -74,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtWidgets import QApplication, QWidget
 
     from sound_vault.vault.analysis import analyze_sound_folder
+    from sound_vault.vault.metadata_io import atomic_write_json, update_json
 
     work = Path(tempfile.mkdtemp(prefix="sc-shots-"))
     os.environ["SOUND_VAULT_DATA_DIR"] = str(work / "data")
@@ -89,12 +90,32 @@ def main(argv: list[str] | None = None) -> int:
     desktop._load_brand_fonts()
     window = desktop.SoundVaultWindow(vault_root=vault)
     window.track_delegate.now = lambda: FIXTURE_NOW
+    window.track_delegate.loader = None  # pictures and waveforms are there at once
     window.show()
     app.processEvents()
     window.vm.rebuild_index()
     window.refresh_table()
     window._update_sidebar_counts()  # what the app's index-finished handler does
     app.processEvents()
+
+    # A song, a post and related sounds for the selected row, and two groups of copies.
+    ids = [window.table.model().music_id_at(row) for row in range(8)]
+    with update_json(window.vm.db.get(ids[2]).folder_path / "metadata.json") as data:
+        data["shazam"] = {
+            "match": "full", "title": "A Song With a Fairly Long Name (Radio Edit)", "artist": "The Example Band & A Guest",
+            "apple_music_url": "https://music.apple.com/us/album/1?i=2", "starts_at": 62.0, "parts": [4, 4],
+        }
+        data["post"] = {
+            "author_handle": "example.maker", "posted_at": "2026-05-04T10:00:00+00:00", "likes": 48200, "views": 1300000,
+            "caption": "the part everyone waits for, with the lights off #fyp #edit",
+        }
+    pairs = [(ids[2], ids[4], "cut"), (ids[2], ids[5], "shares"), (ids[0], ids[1], "same"), (ids[1], ids[0], "same"),
+             *((a, b, "alike") for a in ids[5:8] for b in ids[5:8] if a != b)]
+    atomic_write_json(window.vm.prints_dir / "relations.json", [[a, b, kind, 1.0, 0.0] for a, b, kind in pairs])
+    window.vm._relations = None  # read the file again
+    window.vm.rebuild_index()
+    window.refresh_table()
+    window._update_sidebar_counts()
 
     problems: list[str] = []
     manifest = []

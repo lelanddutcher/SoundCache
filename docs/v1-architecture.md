@@ -34,6 +34,9 @@ V1 screens:
 Local durable truth:
 
 - `metadata.json` inside each sound folder
+  - `post`: the post a sound was saved from (caption, author, date, views, likes, comments, hashtags, link)
+  - `native_sound`: the platform's own sound (title, artist, page, whether it is original audio)
+  - `usage_count`: videos that use the sound. Views and likes belong to `post`.
 - `catalog/sounds.jsonl` rebuilt from sidecars
 - `collections/*.json`
 - `notes.md`

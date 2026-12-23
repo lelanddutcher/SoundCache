@@ -5,8 +5,12 @@ deterministic across runs."""
 from __future__ import annotations
 
 import os
+import sys
+from pathlib import Path
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "fixtures"))
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -27,7 +31,18 @@ def _isolate_app_data(tmp_path_factory):
     # Waveform/BPM analysis shells out to ffmpeg per sound; keep it off for tests that
     # aren't about it (tests/test_analysis*.py and the ingest analysis test turn it on).
     os.environ.setdefault("SOUND_VAULT_DISABLE_ANALYSIS", "1")
+    # Never start the real song helper: it asks Shazam. Its own tests use a fake one.
+    os.environ["SOUND_CACHE_SONGID"] = ""
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_public_pages(monkeypatch):
+    """Imports ask the platform's public page about the post; tests give their own page."""
+    def refuse(url, headers=None):
+        raise OSError(f"no network in tests: {url}")
+
+    monkeypatch.setattr("sound_vault.ingest.source_info.fetch_page", refuse)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -59,3 +74,41 @@ def _tear_down_qt_before_exit():
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     app.processEvents()
     gc.collect()
+
+
+@pytest.fixture
+def quiet_env(monkeypatch, tmp_path):
+    # Its own settings: a filter or search that one test leaves on must not hide rows in the next.
+    monkeypatch.setenv("SOUND_VAULT_CONFIG_DIR", str(tmp_path / "config"))
+    for flag in (
+        "SOUND_VAULT_DISABLE_AUTO_INDEX",
+        "SOUND_VAULT_DISABLE_RELAY_POLL",
+        "SOUND_VAULT_DISABLE_ONBOARDING",
+        "SOUND_VAULT_DISABLE_TIKTOK_PROMPT",
+        "SOUND_VAULT_DISABLE_ANALYSIS",
+        "SOUND_VAULT_DISABLE_TRANSCRIBE",  # it loads the speech model, and that can't be stopped
+        "SOUND_VAULT_DISABLE_AUDIO",
+    ):
+        monkeypatch.setenv(flag, "1")
+
+
+@pytest.fixture
+def window(tmp_path, quiet_env):
+    pytest.importorskip("PySide6")
+    from fixture_vault import FIXTURE_NOW, build_fixture_vault
+    from PySide6.QtWidgets import QApplication
+
+    from sound_vault.ui.desktop import SoundVaultWindow
+
+    app = QApplication.instance() or QApplication([])
+    build_fixture_vault(tmp_path / "vault", count=24)
+    w = SoundVaultWindow(vault_root=tmp_path / "vault")
+    w.track_delegate.now = lambda: FIXTURE_NOW
+    w.resize(1440, 900)
+    w.show()
+    app.processEvents()
+    w.vm.rebuild_index()
+    w.refresh_table()
+    app.processEvents()
+    yield w
+    w.close()
