@@ -131,6 +131,8 @@ class LibraryViewModel:
             incremental=incremental,
         )
         try:
+            with self.db.write_lock:
+                self.db.written_ids.clear()
             catalog_stats = inspect_catalog_stats(self.vault_root)
             write_event(
                 "index.catalog_inspected",
@@ -151,22 +153,28 @@ class LibraryViewModel:
             write_event(
                 "index.records_built", vault_root=str(self.vault_root), records=total, unchanged=len(scan.unchanged_ids)
             )
-            changed = {record.music_id: record for record in scan.records}
             for record in scan.records:
                 record.has_playable_pointer  # noqa: B018 - remembered, so the list need not work it out
             unloaded = scan.unchanged_ids - self._records_by_id.keys()
             unchanged = {record.music_id: record for record in self.db.get_many(list(unloaded))}
-            with self._lock:
+            with self.db.write_lock, self._lock:
                 self._catalog_stats = catalog_stats
+                # The library stays in use during the scan. What the app saved, added or
+                # removed since the scan began is newer than what the scan read.
+                written = set(self.db.written_ids)
+                changed = {r.music_id: r for r in scan.records if r.music_id not in written}
+                newer = {r.music_id: r for r in self.db.get_many(list(written))}
                 if incremental:
-                    gone = known.keys() - scan.unchanged_ids - changed.keys()
+                    gone = known.keys() - scan.unchanged_ids - changed.keys() - written
                     self.db.delete_many(list(gone))
-                    self.db.upsert_many(scan.records, scan.fingerprints)
-                    current = {k: v for k, v in self._records_by_id.items() if k not in gone}
-                    self._records_by_id = {**unchanged, **current, **changed}
+                    self.db.upsert_many(list(changed.values()), scan.fingerprints)
+                    kept = {**unchanged, **self._records_by_id}
+                    drop = gone | written
+                    self._records_by_id = {**{k: v for k, v in kept.items() if k not in drop}, **changed, **newer}
                 else:
-                    self.db.rebuild(scan.records, scan.fingerprints)
-                    self._records_by_id = changed
+                    self._records_by_id = {**changed, **newer}
+                    fingerprints = {k: v for k, v in scan.fingerprints.items() if k not in written}
+                    self.db.rebuild(list(self._records_by_id.values()), fingerprints)
             write_event("index.db_rebuilt", index_path=str(self.index_path), records=total)
             return total
         except Exception as exc:

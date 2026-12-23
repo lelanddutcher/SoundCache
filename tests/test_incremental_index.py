@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from sound_vault.ui import view_model
 from sound_vault.ui.view_model import LibraryViewModel
 from sound_vault.vault import indexer
 
@@ -155,6 +156,38 @@ def test_row_changed_by_the_app_is_read_again(vault, monkeypatch):
     assert vm.db.get("1").hashtags == ("fyp",)
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_changes_made_while_a_scan_runs_are_kept(vault, monkeypatch, full):
+    vm = _vm(vault, "a")
+    vm.rebuild_index()
+    vm.db.update_user_notes("5", "old note")
+    _edit(vault / "sounds" / "5 - song 5", user_notes="old note")
+    _edit(vault / "sounds" / "6 - song 6", tiktok_visible_title="new title")
+    real = view_model.scan_index
+
+    def scan_then_edit(*args, **kwargs):
+        result = real(*args, **kwargs)
+        assert vm.set_user_notes("5", "my new note")
+        vm._reindex_one(_sound(vault, "30"))
+        shutil.rmtree(vault / "sounds" / "7 - song 7")
+        vm.db.delete_many(["7"])
+        vm._records_by_id.pop("7", None)
+        return result
+
+    monkeypatch.setattr(view_model, "scan_index", scan_then_edit)
+    vm.rebuild_index() if full else vm.update_index()
+    for records in (vm._records_by_id, {r.music_id: r for r in vm.search("")}):
+        assert records["5"].user_notes == "my new note"
+        assert records["6"].title == "new title"
+        assert "30" in records
+        assert "7" not in records
+    monkeypatch.setattr(view_model, "scan_index", real)
+    vm.update_index()
+    fresh = _vm(vault, "b")
+    fresh.rebuild_index()
+    assert _contents(vm) == _contents(fresh)
+
+
 def test_sound_that_uses_a_file_outside_its_folder_is_always_read(vault, tmp_path, monkeypatch):
     transcript = tmp_path / "elsewhere.json"
     transcript.write_text(json.dumps({"text": "one"}))
@@ -165,6 +198,22 @@ def test_sound_that_uses_a_file_outside_its_folder_is_always_read(vault, tmp_pat
     transcript.write_text(json.dumps({"text": "two"}))
     vm.update_index()
     assert vm.db.get("1").transcript_text == "two"
+
+
+@pytest.mark.parametrize("where", ["transcript.json", "transcripts/local_x/transcript.json", "transcripts/cloud/best.json"])
+def test_edited_transcript_is_read_again_wherever_it_is(vault, monkeypatch, where):
+    folder = vault / "sounds" / "1 - song 1"
+    transcript = folder / where
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text(json.dumps({"text": "one"}))
+    _edit(folder, paths={"transcript": where})
+    _age(vault)
+    vm = _vm(vault, "a")
+    vm.rebuild_index()
+    assert vm.db.get("1").transcript_text == "one"
+    transcript.write_text(json.dumps({"text": "two!"}))
+    vm.update_index()
+    assert vm.db.get("1").transcript_text == "two!"
 
 
 def test_index_from_an_older_version_is_rebuilt_in_full(vault):

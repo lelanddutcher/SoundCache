@@ -6,6 +6,7 @@ import re
 import sqlite3
 from pathlib import Path
 from sys import intern
+from threading import RLock
 
 from sound_vault.vault.indexer import SoundRecord
 
@@ -86,6 +87,9 @@ def _record_values(record: SoundRecord, fingerprint: str = "") -> tuple:
 
 class IndexDatabase:
     def __init__(self, path: Path) -> None:
+        self.write_lock = RLock()
+        # Sounds written since a scan last cleared this: what the scan read of them may be old.
+        self.written_ids: set[str] = set()
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -140,7 +144,8 @@ class IndexDatabase:
             f"ON CONFLICT(music_id) DO UPDATE SET {update_clause}"
         )
         fingerprints = fingerprints or {}
-        with self._connect() as db:
+        with self.write_lock, self._connect() as db:
+            self.written_ids |= deduped.keys()
             db.executemany(
                 sql, (_record_values(record, fingerprints.get(record.music_id, "")) for record in deduped.values())
             )
@@ -160,7 +165,8 @@ class IndexDatabase:
         ids = [mid for mid in music_ids if mid]
         if not ids:
             return
-        with self._connect() as db:
+        with self.write_lock, self._connect() as db:
+            self.written_ids.update(ids)
             self._delete_ids(db, "sounds", ids)
             self._delete_ids(db, "sounds_search", ids)
             db.commit()
@@ -322,12 +328,13 @@ class IndexDatabase:
 
     def update_user_notes(self, music_id: str, notes: str) -> bool:
         """Set a sound's user notes + refresh its search row so notes are searchable."""
-        record = self.get(music_id)
-        if record is None:
-            return False
         from dataclasses import replace
 
-        self.upsert(replace(record, user_notes=notes))
+        with self.write_lock:
+            record = self.get(music_id)
+            if record is None:
+                return False
+            self.upsert(replace(record, user_notes=notes))
         return True
 
     def count_usage_at_least(self, threshold: int) -> int:

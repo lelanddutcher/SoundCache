@@ -411,31 +411,33 @@ def _duration_from_data_or_audio(data: dict[str, Any], audio_path: Path | None) 
     return None
 
 
-# Files whose content the index never reads; only their names matter to it.
-_CONTENT_NOT_INDEXED = (".m4a", ".mp3", ".wav", ".mp4", ".jpg", ".jpeg", ".png", ".webp", "waveform.json")
+# The files whose content the list index reads. Of all others only the names matter to it.
+_MANIFEST_NAME = "associated_videos_manifest.json"
+_TRANSCRIPT_NAMES = ("transcript.json", "sound_transcript.json", "speech_transcript.json")
+_CONTENT_INDEXED = {"metadata.json", _MANIFEST_NAME, *_TRANSCRIPT_NAMES}
 
 
 class FolderListing:
-    """Everything in one sound folder, read once.
+    """The parts of one sound folder that the index uses, read once.
 
     Answers "does this file exist?" without another disk call, and gives the folder a
-    fingerprint: the names of all files, plus time and size of each file whose content is
+    fingerprint: the names of its files, plus time and size of each file whose content is
     indexed. The same fingerprint means the same index row. Names are compared directly, so
     a coarse folder time on a network share cannot hide an added or deleted file.
+
+    On a network share each call costs milliseconds, so this leaves out what the index does
+    not use, such as old transcription attempts. :meth:`covers` tells whether a file is in.
     """
 
     def __init__(self, folder: Path) -> None:
         self.folder = str(folder)
         self.files: dict[str, list[str]] = {}  # directory path -> sorted names in it
         self._folded: dict[str, set[str]] = {}
-        self._stamps: list[tuple[str, int, int]] = []
+        self._stamps: dict[str, tuple[int, int]] = {}
         self.readable = True
-        self._read(self.folder, depth=0)
+        self._read(self.folder, lambda name: name in ("videos", "transcripts"))
 
-    def _read(self, directory: str, depth: int) -> None:
-        if depth > 8:  # a linked folder that contains itself
-            self.readable = False
-            return
+    def _read(self, directory: str, wanted: Callable[[str], bool]) -> None:
         names: list[str] = []
         try:
             with os.scandir(directory) as entries:
@@ -444,16 +446,24 @@ class FolderListing:
                         continue  # a broken link does not exist to the indexer
                     names.append(entry.name)
                     if entry.is_dir():
-                        self._read(entry.path, depth + 1)
-                    elif not entry.name.startswith(".") and not entry.name.lower().endswith(_CONTENT_NOT_INDEXED):
+                        if wanted(entry.name):
+                            in_transcripts = entry.name == "transcripts"
+                            self._read(entry.path, lambda name, go=in_transcripts: go and name.startswith("local"))
+                    elif entry.name in _CONTENT_INDEXED:
                         info = entry.stat()
-                        self._stamps.append((entry.path, info.st_mtime_ns, info.st_size))
+                        self._stamps[entry.path] = (info.st_mtime_ns, info.st_size)
         except OSError:
             self.readable = False
             return
         names.sort()
         self.files[directory] = names
         self._folded[directory] = {name.lower() for name in names}
+
+    def covers(self, path: Path, *, content: bool = False) -> bool:
+        """True when the fingerprint changes if this file goes, or (``content``) is edited."""
+        if str(path) == self.folder:
+            return True
+        return str(path) in self._stamps if content else str(path.parent) in self.files
 
     def names(self, subdirectory: str = "") -> list[str]:
         return self.files.get(f"{self.folder}/{subdirectory}" if subdirectory else self.folder, [])
@@ -475,9 +485,9 @@ class FolderListing:
     def fingerprint(self, salt: str, *, settled_before_ns: int) -> str:
         """Empty when the folder must be read again next time: it could not be listed, or a
         file is so new that a second edit could still get the same time."""
-        if not self.readable or any(mtime >= settled_before_ns for _path, mtime, _size in self._stamps):
+        if not self.readable or any(mtime >= settled_before_ns for mtime, _size in self._stamps.values()):
             return ""
-        return _digest(salt, self.folder, sorted(self.files.items()), sorted(self._stamps))
+        return _digest(salt, self.folder, sorted(self.files.items()), sorted(self._stamps.items()))
 
 
 def _digest(*parts: Any) -> str:
@@ -813,7 +823,7 @@ def _transcript_context(
     if not load_sidecars:
         return {"text": "", "language": "", "path": transcript_path}
     if transcript_path is None and folder:
-        for name in ("transcript.json", "sound_transcript.json", "speech_transcript.json"):
+        for name in _TRANSCRIPT_NAMES:
             candidate = folder / name
             if _path_exists(candidate, listing):
                 transcript_path = candidate
@@ -1266,7 +1276,7 @@ def scan_index(
             listing=listing,
             metadata_merged=source.row is None,
         )
-        if record is not None and fingerprint and not _is_self_contained(record, folder):
+        if record is not None and fingerprint and not _is_covered(record, listing):
             fingerprint = ""
         return record, fingerprint, ""
 
@@ -1316,13 +1326,19 @@ def _catalog_rows(vault_root: Path) -> list[tuple[dict[str, Any], str]]:
     return rows
 
 
-def _is_self_contained(record: SoundRecord, folder: Path | None) -> bool:
-    """True when every file the record found is inside ``folder``, so that the folder's
-    fingerprint covers all of them."""
-    paths = [record.folder_path, record.transcript_path, *record.evidence_images]
-    paths += [path for video in record.associated_videos for path in (video.video_path, video.screenshot_path)]
-    inside = f"{folder}/"
-    return all(path is None or f"{path}/".startswith(inside) for path in paths)
+def _is_covered(record: SoundRecord, listing: FolderListing | None) -> bool:
+    """True when the folder's fingerprint covers every file the record was made from."""
+    seen = [record.folder_path, *record.evidence_images]
+    seen += [path for video in record.associated_videos for path in (video.video_path, video.screenshot_path)]
+    paths = record.raw.get("paths")
+    manifest = paths.get("associated_videos_manifest") if isinstance(paths, dict) else None
+    if listing is None:
+        return not manifest and record.transcript_path is None and not any(seen)
+    return (
+        all(path is None or listing.covers(path) for path in seen)
+        and (record.transcript_path is None or listing.covers(record.transcript_path, content=True))
+        and (not manifest or Path(str(manifest)).name == _MANIFEST_NAME)
+    )
 
 
 def _deduplicate_records(records: list[SoundRecord]) -> list[SoundRecord]:
