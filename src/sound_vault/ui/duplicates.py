@@ -10,8 +10,9 @@ from PySide6.QtWidgets import (
 )
 
 from sound_vault.ui.track_list import (
-    INK, ElidedLabel, IconButton, format_duration, format_uses, initials, paint_rounded_art, short_date, tile_color,
+    INK, ElidedLabel, IconButton, format_duration, format_uses, initials, paint_rounded_art, row_subtitle, short_date, tile_color,
 )
+from sound_vault.vault.indexer import display_title
 
 MAX_CARDS = 30  # a page of cards; the next ones move up as groups are done
 
@@ -42,7 +43,7 @@ class _Art(QWidget):
         if pixmap is None:
             painter.fillPath(path, tile_color(self._record.music_id))
             painter.setPen(INK)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, initials(self._record.title))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, initials(display_title(self._record)))
 
 
 class DuplicatesPage(QWidget):
@@ -148,7 +149,7 @@ class GroupCard(QFrame):
         radio = QRadioButton()
         radio.setChecked(checked)
         radio.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        radio.setAccessibleName(f"Keep {record.title}")
+        radio.setAccessibleName(f"Keep {display_title(record)}")
         self.choice.addButton(radio)
         self.radios[record.music_id] = radio
         play = IconButton("play", "Play", self)
@@ -157,9 +158,9 @@ class GroupCard(QFrame):
         self.play_buttons[record.music_id] = play
         text = QVBoxLayout()
         text.setSpacing(1)
-        title = ElidedLabel(record.title or record.music_id)
+        title = ElidedLabel(display_title(record))
         title.setObjectName("songTitle")
-        facts = [record.artist if record.artist != record.title else "", format_duration(record.duration_seconds) if record.duration_seconds else ""]
+        facts = [row_subtitle(record), format_duration(record.duration_seconds) if record.duration_seconds else ""]
         if record.usage_count:
             facts.append(f"{format_uses(record.usage_count)} uses")
         if record.added_at:

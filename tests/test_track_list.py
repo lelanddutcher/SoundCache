@@ -453,3 +453,26 @@ def test_resample_averages_so_a_short_lull_still_dips():
     loud_with_lull = [1.0, 1.0, 0.1, 1.0, 1.0, 1.0, 1.0, 1.0]
     bars = resample_peaks(loud_with_lull, 4)
     assert bars[1] < 0.6 and bars[0] == 1.0
+
+
+def test_pictures_and_waveforms_arrive_without_stopping_the_list(window):
+    """A slow drive must not hold up painting; the row fills in when its files are read."""
+    import threading
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    delegate = window.track_delegate
+    drive = threading.Event()
+    slow = delegate.artwork._read
+    delegate.artwork._read = lambda path, size: (drive.wait(5), slow(path, size))[1]
+    delegate.artwork._items.clear()
+    record = next(r for r in window.current_rows if r.artwork_path is not None)
+    started = time.monotonic()
+    assert delegate.artwork.get(record.artwork_path, 112, delegate.loader) is None
+    assert time.monotonic() - started < 1 and delegate.artwork.coming(record.artwork_path, 112)
+    drive.set()
+    deadline = time.monotonic() + 5
+    while delegate.artwork.coming(record.artwork_path, 112) and time.monotonic() < deadline:
+        QApplication.processEvents()
+    assert delegate.artwork.get(record.artwork_path, 112, delegate.loader) is not None

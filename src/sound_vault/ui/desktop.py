@@ -109,6 +109,7 @@ from sound_vault.ui.song_card import MAX_RELATED, SongCard, SongView, song_view
 from sound_vault.ui.track_list import (
     ART_RADIUS,
     CYAN,
+    BackgroundLoader,
     MUTED,
     SURFACE_INSET,
     SURFACE_RADIUS,
@@ -2969,6 +2970,8 @@ class SoundVaultWindow(QMainWindow):
         # every handler above (preview, context menu, drag-out, play) serves both views.
         self.track_delegate = TrackRowDelegate(self)
         self.track_list = TrackListView(self.track_delegate)
+        self.track_delegate.loader = BackgroundLoader(self)
+        self.track_delegate.loader.arrived.connect(self.track_list.viewport().update)
         self.track_list.setModel(self.table.model())
         self.track_list.setModelColumn(SOUND_COL)
         self.track_list.setSelectionModel(self.table.selectionModel())

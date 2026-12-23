@@ -5,8 +5,8 @@ Rows are painted by :class:`TrackRowDelegate` on top of the existing
 table's model *and* selection model, so every existing handler (preview pane,
 context menu, drag-out, play, favorites) keeps working whichever view is showing.
 
-Painting never touches the disk on the hot path: artwork thumbnails and waveform
-peaks come from small LRU caches filled on first sight.
+Painting does not wait for the disk: artwork thumbnails and waveform peaks come from
+small LRU caches, and :class:`BackgroundLoader` fills them for rows seen for the first time.
 
 Layout is responsive. Columns drop out as the row narrows (tags first, then uses,
 then the waveform) so nothing ever overlaps or clips mid-glyph; see
@@ -15,18 +15,20 @@ then the waveform) so nothing ever overlaps or clips mid-glyph; see
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QFont,
     QFontMetrics,
+    QImage,
     QImageReader,
     QKeyEvent,
     QPainter,
@@ -209,6 +211,61 @@ def resample_peaks(peaks: list[float], bars: int) -> list[float]:
 
 
 # ---------------------------------------------------------------- caches
+class BackgroundLoader(QObject):
+    """Reads files for the list on a few threads. A library on a network drive answers in 10 to
+    100 ms per file, so reading while painting makes scrolling stutter."""
+
+    arrived = Signal()  # something new to paint
+    _read = Signal(object, object, object)  # key, store, result
+
+    THREADS = 4
+    WAITING = 80  # about four screens of rows; the oldest are forgotten, and asked again when seen
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._waiting: OrderedDict[Any, tuple[Callable[[], Any], Callable[[Any], None]]] = OrderedDict()
+        self._reading: set[Any] = set()
+        self._more = threading.Condition()
+        self._threads = 0
+        self._read.connect(self._store)
+
+    def request(self, key: Any, read: Callable[[], Any], store: Callable[[Any], None]) -> None:
+        """``read`` runs on a thread, then ``store`` gets its result on the UI thread."""
+        with self._more:
+            if key in self._reading:
+                return
+            self._waiting[key] = (read, store)
+            self._waiting.move_to_end(key)  # what was painted last is on screen now: it goes first
+            if len(self._waiting) > self.WAITING:
+                self._waiting.popitem(last=False)
+            if self._threads < self.THREADS:
+                self._threads += 1
+                threading.Thread(target=self._work, name="list-loader", daemon=True).start()
+            self._more.notify()
+
+    def _work(self) -> None:
+        while True:
+            with self._more:
+                while not self._waiting:
+                    self._more.wait()
+                key, (read, store) = self._waiting.popitem()
+                self._reading.add(key)
+            try:
+                result = read()
+            except Exception:  # noqa: BLE001 - an unreadable file shows as no picture
+                result = None
+            try:
+                self._read.emit(key, store, result)
+            except RuntimeError:  # the window is gone
+                return
+
+    def _store(self, key: Any, store: Callable[[Any], None], result: Any) -> None:
+        store(result)
+        with self._more:
+            self._reading.discard(key)
+        self.arrived.emit()
+
+
 class ArtworkCache:
     """Scaled artwork thumbnails, decoded at the target size (QImageReader scales
     during decode, so a 1000 px JPEG never lands in memory full size)."""
@@ -217,15 +274,31 @@ class ArtworkCache:
         self._items: OrderedDict[tuple[str, int], QPixmap | None] = OrderedDict()
         self._capacity = capacity
 
-    def get(self, path: Path | None, size: int) -> QPixmap | None:
+    def get(self, path: Path | None, size: int, loader: BackgroundLoader | None = None) -> QPixmap | None:
+        """The thumbnail, or None when there is none. With a ``loader`` a picture that is not
+        here yet comes later; until then :meth:`coming` is true."""
         if path is None:
             return None
         key = (str(path), size)
         if key in self._items:
             self._items.move_to_end(key)
             return self._items[key]
-        pixmap = None
-        reader = QImageReader(str(path))
+        if loader is not None:
+            loader.request(key, lambda: self._read(path, size), lambda image: self._put(key, image))
+            return None
+        return self._put(key, self._read(path, size))
+
+    def coming(self, path: Path | None, size: int) -> bool:
+        return path is not None and (str(path), size) not in self._items
+
+    @staticmethod
+    def _read(path: Path, size: int) -> QImage | None:
+        try:
+            data = QByteArray(Path(path).read_bytes())  # QImageReader would stop every thread while the drive answers
+        except OSError:
+            return None
+        buffer = QBuffer(data)
+        reader = QImageReader(buffer)
         if reader.canRead():
             original = reader.size()
             if original.isValid() and original.width() > 0 and original.height() > 0:
@@ -233,7 +306,11 @@ class ArtworkCache:
                 reader.setScaledSize(QSize(max(1, round(original.width() * scale)), max(1, round(original.height() * scale))))
             image = reader.read()
             if not image.isNull():
-                pixmap = QPixmap.fromImage(image)
+                return image
+        return None
+
+    def _put(self, key: tuple[str, int], image: QImage | None) -> QPixmap | None:
+        pixmap = QPixmap.fromImage(image) if image is not None else None  # only on the UI thread
         self._items[key] = pixmap
         if len(self._items) > self._capacity:
             self._items.popitem(last=False)
@@ -245,14 +322,19 @@ class PeaksCache:
         self._items: OrderedDict[str, list[float] | None] = OrderedDict()
         self._capacity = capacity
 
-    def get(self, path: Path | None) -> list[float] | None:
+    def get(self, path: Path | None, loader: BackgroundLoader | None = None) -> list[float] | None:
         if path is None:
             return None
         key = str(path)
         if key in self._items:
             self._items.move_to_end(key)
             return self._items[key]
-        peaks = load_peaks(path)
+        if loader is not None:
+            loader.request(key, lambda: load_peaks(path), lambda peaks: self._put(key, peaks))
+            return None
+        return self._put(key, load_peaks(path))
+
+    def _put(self, key: str, peaks: list[float] | None) -> list[float] | None:
         if peaks is None:
             return None  # don't cache misses: the backfill may write the file any moment
         self._items[key] = peaks
@@ -527,6 +609,7 @@ class TrackRowDelegate(QStyledItemDelegate):
         self.density = "comfortable"
         self.artwork = ArtworkCache()
         self.peaks = PeaksCache()
+        self.loader: BackgroundLoader | None = None  # None: read files while painting
         self.now: Callable[[], datetime] = lambda: datetime.now(UTC)
         self.title_font = QFont("Quicksand", 11)
         self.title_font.setPixelSize(15)
@@ -635,10 +718,12 @@ class TrackRowDelegate(QStyledItemDelegate):
         return f
 
     def _paint_art(self, painter: QPainter, r: QRect, record) -> None:
-        pixmap = self.artwork.get(record.artwork_path, r.width() * 2)
+        pixmap = self.artwork.get(record.artwork_path, r.width() * 2, self.loader)
         clip = paint_rounded_art(painter, QRectF(r), pixmap)
         painter.save()
-        if pixmap is None:
+        if pixmap is None and self.artwork.coming(record.artwork_path, r.width() * 2):
+            painter.fillPath(clip, RAISED)  # its picture is on the way
+        elif pixmap is None:
             painter.fillPath(clip, tile_color(record.music_id))
             f = QFont(self.art_font)
             f.setPixelSize(max(10, round(r.width() / 3.2)))
@@ -693,7 +778,7 @@ class TrackRowDelegate(QStyledItemDelegate):
             painter.setPen(pen)
             painter.drawLine(r.left(), r.center().y(), r.right(), r.center().y())
             return
-        peaks = self.peaks.get(record.waveform_path)
+        peaks = self.peaks.get(record.waveform_path, self.loader)
         bar_w, bar_gap = 2, 1
         bars = max(1, r.width() // (bar_w + bar_gap))
         values = resample_peaks(peaks, bars) if peaks else None

@@ -90,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     desktop._load_brand_fonts()
     window = desktop.SoundVaultWindow(vault_root=vault)
     window.track_delegate.now = lambda: FIXTURE_NOW
+    window.track_delegate.loader = None  # pictures and waveforms are there at once
     window.show()
     app.processEvents()
     window.vm.rebuild_index()
