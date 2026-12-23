@@ -288,7 +288,10 @@ class IndexDatabase:
                 "AND COALESCE(sounds.local_audio_path, '') != ''"
             )
         elif media_filter == "has_song":
-            clauses.append("""sounds.raw_json LIKE '%"spotify_url": "https://open.spotify.com/track/%'""")
+            clauses.append(
+                """(sounds.raw_json LIKE '%"match": "full"%' OR sounds.raw_json LIKE '%"match": "part"%'"""
+                """ OR sounds.raw_json LIKE '%"spotify_url": "https://open.spotify.com/track/%')"""
+            )
         elif media_filter == "has_videos":
             clauses.append("sounds.associated_video_count > 0")
         elif media_filter == "missing_videos":

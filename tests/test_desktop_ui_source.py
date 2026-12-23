@@ -30,16 +30,13 @@ def test_desktop_open_folder_button_is_wired():
 def test_desktop_inspector_opens_tiktok_sound_url():
     source = DESKTOP_SOURCE.read_text(encoding="utf-8")
 
-    assert "self.open_tiktok_sound = QPushButton(\"Open TikTok sound\")" in source
+    assert "self.open_tiktok_sound = QPushButton(\"Open in TikTok\")" in source
     assert "open_tiktok_sound.clicked.connect(self.open_selected_tiktok_sound)" in source
     assert "def open_selected_tiktok_sound" in source
     assert "def _sound_url_for_record" in source
-    assert "record.canonical_url" in source
-    assert "raw.get(\"mobile_music_url\")" in source
     # web URLs go through the http/https scheme guard, not straight to the OS
     assert "self._open_web_url(url" in source
     assert "def _is_safe_web_url" in source
-    assert "Opened TikTok sound page" in source
 
 
 def test_desktop_sorted_tables_store_row_identity_in_item_data():

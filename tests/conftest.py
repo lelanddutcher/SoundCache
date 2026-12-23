@@ -31,6 +31,8 @@ def _isolate_app_data(tmp_path_factory):
     # Waveform/BPM analysis shells out to ffmpeg per sound; keep it off for tests that
     # aren't about it (tests/test_analysis*.py and the ingest analysis test turn it on).
     os.environ.setdefault("SOUND_VAULT_DISABLE_ANALYSIS", "1")
+    # Never start the real song helper: it asks Shazam. Its own tests use a fake one.
+    os.environ["SOUND_CACHE_SONGID"] = ""
     yield
 
 
@@ -75,13 +77,16 @@ def _tear_down_qt_before_exit():
 
 
 @pytest.fixture
-def quiet_env(monkeypatch):
+def quiet_env(monkeypatch, tmp_path):
+    # Its own settings: a filter or search that one test leaves on must not hide rows in the next.
+    monkeypatch.setenv("SOUND_VAULT_CONFIG_DIR", str(tmp_path / "config"))
     for flag in (
         "SOUND_VAULT_DISABLE_AUTO_INDEX",
         "SOUND_VAULT_DISABLE_RELAY_POLL",
         "SOUND_VAULT_DISABLE_ONBOARDING",
         "SOUND_VAULT_DISABLE_TIKTOK_PROMPT",
         "SOUND_VAULT_DISABLE_ANALYSIS",
+        "SOUND_VAULT_DISABLE_TRANSCRIBE",  # it loads the speech model, and that can't be stopped
         "SOUND_VAULT_DISABLE_AUDIO",
     ):
         monkeypatch.setenv(flag, "1")

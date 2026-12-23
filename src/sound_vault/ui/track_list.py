@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
 )
 
 from sound_vault.vault.indexer import display_title, has_speech
+from sound_vault.vault.soundprint import song_of
 from sound_vault.vault.waveform_io import load_peaks
 
 # ---------------------------------------------------------------- tokens (board 2)
@@ -107,6 +108,15 @@ def format_bpm(bpm: float | None) -> str:
     return f"{int(round(bpm))} BPM" if bpm else "—"
 
 
+def short_date(value: str) -> str:
+    """"2026-05-04T10:00:00" -> "May 4, 2026"."""
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return value[:10]
+    return f"{when:%b} {when.day}, {when.year}"
+
+
 def format_uses(count: int | None) -> str:
     if count is None:
         return "—"
@@ -155,10 +165,24 @@ def tile_color(music_id: str) -> QColor:
     return TILES[int.from_bytes(digest, "big") % len(TILES)]
 
 
+def row_subtitle(record) -> str:
+    """The line under a sound's title: the song in it, if Shazam knows it, and who made the
+    sound. Never the same name twice."""
+    title = display_title(record)
+    artist = (record.artist or "").strip()
+    parts = []
+    song = song_of(record)
+    if song.get("match") in ("full", "part") and str(song.get("title") or "").casefold() not in title.casefold():
+        parts.append(f"♪ {song.get('title')} – {song.get('artist')}")
+    if artist and artist.casefold() != title.casefold() and artist.casefold() != str(song.get("artist") or "").casefold():
+        parts.append(artist)
+    return " · ".join(parts) or (artist if artist.casefold() != title.casefold() else "")
+
+
 def accessible_row_text(record) -> str:
     parts = [display_title(record)]
-    if record.artist:
-        parts.append(record.artist)
+    if subtitle := row_subtitle(record):
+        parts.append(subtitle)
     parts.append(format_duration(record.duration_seconds))
     if record.bpm:
         parts.append(format_bpm(record.bpm))
@@ -631,9 +655,7 @@ class TrackRowDelegate(QStyledItemDelegate):
 
     def _paint_text(self, painter: QPainter, r: QRect, record, *, playing: bool = False) -> None:
         title = display_title(record)
-        artist = (record.artist or "").strip()
-        if artist.casefold() == title.casefold():
-            artist = ""  # never print the same name twice
+        artist = row_subtitle(record)
         new = is_new(record.added_at, self.now())
         fm = QFontMetrics(self.title_font)
         badge_w = QFontMetrics(self.badge_font).horizontalAdvance("NEW") + 8 if new else 0
@@ -1057,10 +1079,9 @@ def paint_rounded_art(painter: QPainter, rect: QRectF, pixmap: QPixmap | None, r
         return path
     texture = QPixmap(pixmap)
     texture.setDevicePixelRatio(1.0)  # the transform below works in source pixels
-    side = min(texture.width(), texture.height())
-    scale = rect.width() / side
+    scale = max(rect.width() / texture.width(), rect.height() / texture.height())
     transform = QTransform()
-    transform.translate(rect.left() - (texture.width() - side) / 2 * scale, rect.top() - (texture.height() - side) / 2 * scale)
+    transform.translate(rect.center().x() - texture.width() * scale / 2, rect.center().y() - texture.height() * scale / 2)
     transform.scale(scale, scale)
     brush = QBrush(texture)
     brush.setTransform(transform)

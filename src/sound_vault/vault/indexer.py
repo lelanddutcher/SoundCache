@@ -187,7 +187,9 @@ class SoundRecord(_PackedFields):
 
     @property
     def search_text(self) -> str:
-        post, sound = (_dict_at(self.raw, key) for key in ("post", "native_sound"))
+        post, sound, song = (_dict_at(self.raw, key) for key in ("post", "native_sound", "shazam"))
+        if song.get("match") not in ("full", "part"):
+            song = {}
         return " ".join(
             part
             for part in [
@@ -211,7 +213,7 @@ class SoundRecord(_PackedFields):
                 *self.hashtags,
                 *(f"#{tag}" for tag in self.hashtags),
                 *(str(post.get(key) or "") for key in ("caption", "author_name", "author_handle")),
-                *(str(sound.get(key) or "") for key in ("title", "artist")),
+                *(str(source.get(key) or "") for source in (sound, song) for key in ("title", "artist")),
             ]
             if part
         ).lower()

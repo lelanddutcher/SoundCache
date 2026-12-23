@@ -222,22 +222,12 @@ class AppSettings:
         self._data["leaderboard_opt_in"] = bool(enabled)
         self._write()
 
-    def song_lookup_enabled(self) -> bool:
-        return bool(self._data.get("song_lookup", False))
+    def name_songs_enabled(self) -> bool:
+        """Ask Shazam about every sound. Off until the user turns it on: it sends sound prints to Apple."""
+        return bool(self._data.get("name_songs", False))
 
-    def set_song_lookup_enabled(self, enabled: bool) -> None:
-        self._data["song_lookup"] = bool(enabled)
-        self._write()
-
-    def song_lookup_misses(self) -> dict[str, int]:
-        """music_id -> how often TikTok did not answer when asked for the song."""
-        misses = self._data.get("song_lookup_misses")
-        return dict(misses) if isinstance(misses, dict) else {}
-
-    def add_song_lookup_miss(self, music_id: str) -> None:
-        misses = self.song_lookup_misses()
-        misses[music_id] = int(misses.get(music_id, 0)) + 1
-        self._data["song_lookup_misses"] = misses
+    def set_name_songs_enabled(self, enabled: bool) -> None:
+        self._data["name_songs"] = bool(enabled)
         self._write()
 
     def table_layout(self, table_name: str) -> bytes | None:
