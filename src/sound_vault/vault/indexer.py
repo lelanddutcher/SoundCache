@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import hashlib
 import json
 import re
 from sound_vault.vault.metadata_io import read_json_lenient
 import os
 from pathlib import Path
 import subprocess
-from typing import Any, Literal
+import time
+from typing import Any, Callable, Literal, Mapping
 
+from sound_vault import __version__
 from sound_vault.vault.hashtags import (
     enrich_video_record_hashtags,
     unique_hashtags,
@@ -50,8 +54,76 @@ class AssociatedVideo:
     hashtags: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class SoundRecord:
+def _load_json(text: str | None, kind: type) -> Any:
+    """Parsed ``text`` when it is a ``kind`` (dict or list), else an empty one."""
+    try:
+        data = json.loads(text) if text else None
+    except (TypeError, json.JSONDecodeError):
+        data = None
+    return data if isinstance(data, kind) else kind()
+
+
+def _load_paths(text: str | None) -> tuple[Path, ...]:
+    return tuple(Path(str(p)) for p in _load_json(text, list) if p)
+
+
+def _load_videos(text: str | None) -> tuple[AssociatedVideo, ...]:
+    return tuple(
+        AssociatedVideo(
+            rank=int(entry.get("rank") or 0),
+            video_id=str(entry.get("video_id") or ""),
+            author_handle=str(entry.get("author_handle") or ""),
+            video_url=str(entry.get("video_url") or ""),
+            description=str(entry.get("description") or ""),
+            video_path=Path(entry["video_path"]) if entry.get("video_path") else None,
+            screenshot_path=Path(entry["screenshot_path"]) if entry.get("screenshot_path") else None,
+            page_title=str(entry.get("page_title") or ""),
+            captured_at=str(entry.get("captured_at") or ""),
+            download_bytes=entry.get("download_bytes"),
+            hashtags=tuple(entry.get("hashtags") or ()),
+        )
+        for entry in _load_json(text, list)
+        if isinstance(entry, dict)
+    )
+
+
+def _dump_raw(raw: dict[str, Any]) -> str:
+    try:
+        return json.dumps(raw or {}, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return "{}"
+
+
+def _dump_paths(paths: tuple[Path, ...]) -> str:
+    return json.dumps([str(p) for p in paths], ensure_ascii=False)
+
+
+def _dump_videos(videos: tuple[AssociatedVideo, ...]) -> str:
+    rows = [{f.name: getattr(video, f.name) for f in fields(video)} for video in videos]
+    return json.dumps(rows, ensure_ascii=False, default=str)  # default: paths
+
+
+# Fields a record in the index keeps as JSON text and decodes on each read. The list
+# never reads them, and decoded they are most of the time and memory a big library takes.
+_PACKED_LOADERS: tuple[tuple[str, Callable[[str], Any]], ...] = (
+    ("raw", lambda text: _load_json(text, dict)),
+    ("evidence_images", _load_paths),
+    ("associated_videos", _load_videos),
+)
+
+
+class _PackedFields:
+    __slots__ = ("_packed", "_playable")
+
+    def __getattr__(self, name: str) -> Any:  # only called for an unset slot
+        for position, (field_name, load) in enumerate(_PACKED_LOADERS):
+            if field_name == name:
+                return load(object.__getattribute__(self, "_packed")[position])
+        raise AttributeError(name)
+
+
+@dataclass(frozen=True, slots=True)
+class SoundRecord(_PackedFields):
     music_id: str
     title: str
     artist: str
@@ -84,6 +156,35 @@ class SoundRecord:
     bpm: float | None = None
     waveform_path: Path | None = None
 
+    def pack(self, texts: tuple[str, str, str]) -> "SoundRecord":
+        """Hold the _PACKED_LOADERS fields as these JSON texts from now on; returns self."""
+        object.__setattr__(self, "_packed", texts)
+        for name, _load in _PACKED_LOADERS:
+            object.__delattr__(self, name)
+        return self
+
+    def packed(self) -> tuple[str, str, str]:
+        """The JSON texts, packing the record first if it still holds decoded values."""
+        try:
+            return self._packed
+        except AttributeError:
+            self.pack((_dump_raw(self.raw), _dump_paths(self.evidence_images), _dump_videos(self.associated_videos)))
+            return self._packed
+
+    @property
+    def has_playable_pointer(self) -> bool:
+        """True when the metadata names audio to play: a local file or a preview URL."""
+        if self.local_audio_path is not None:
+            return True
+        try:
+            return self._playable
+        except AttributeError:
+            # Most sounds without audio name no source at all; the text shows that unparsed.
+            packed = getattr(self, "_packed", None)
+            playable = (not packed or _PLAYABLE_KEY.search(packed[0]) is not None) and _raw_has_playable_pointer(self.raw)
+            object.__setattr__(self, "_playable", playable)
+            return playable
+
     @property
     def search_text(self) -> str:
         return " ".join(
@@ -111,6 +212,22 @@ class SoundRecord:
             ]
             if part
         ).lower()
+
+
+_PLAYABLE_KEY = re.compile(r'"(?:preview_url|audio_url|media_url|audio|preview|preview_audio|m4a|file)":')
+
+
+def _raw_has_playable_pointer(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    for key in ("preview_url", "audio_url", "media_url"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.startswith(("http://", "https://")):
+            return True
+    paths = raw.get("paths")
+    if not isinstance(paths, dict):
+        return False
+    return any(paths.get(key) for key in ("audio", "preview", "preview_audio", "m4a", "file"))
 
 
 # Canonical transcript states, shared by the inspector, filters, and health
@@ -294,6 +411,87 @@ def _duration_from_data_or_audio(data: dict[str, Any], audio_path: Path | None) 
     return None
 
 
+# Files whose content the index never reads; only their names matter to it.
+_CONTENT_NOT_INDEXED = (".m4a", ".mp3", ".wav", ".mp4", ".jpg", ".jpeg", ".png", ".webp", "waveform.json")
+
+
+class FolderListing:
+    """Everything in one sound folder, read once.
+
+    Answers "does this file exist?" without another disk call, and gives the folder a
+    fingerprint: the names of all files, plus time and size of each file whose content is
+    indexed. The same fingerprint means the same index row. Names are compared directly, so
+    a coarse folder time on a network share cannot hide an added or deleted file.
+    """
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = str(folder)
+        self.files: dict[str, list[str]] = {}  # directory path -> sorted names in it
+        self._folded: dict[str, set[str]] = {}
+        self._stamps: list[tuple[str, int, int]] = []
+        self.readable = True
+        self._read(self.folder, depth=0)
+
+    def _read(self, directory: str, depth: int) -> None:
+        if depth > 8:  # a linked folder that contains itself
+            self.readable = False
+            return
+        names: list[str] = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.is_symlink() and not os.path.exists(entry.path):
+                        continue  # a broken link does not exist to the indexer
+                    names.append(entry.name)
+                    if entry.is_dir():
+                        self._read(entry.path, depth + 1)
+                    elif not entry.name.startswith(".") and not entry.name.lower().endswith(_CONTENT_NOT_INDEXED):
+                        info = entry.stat()
+                        self._stamps.append((entry.path, info.st_mtime_ns, info.st_size))
+        except OSError:
+            self.readable = False
+            return
+        names.sort()
+        self.files[directory] = names
+        self._folded[directory] = {name.lower() for name in names}
+
+    def names(self, subdirectory: str = "") -> list[str]:
+        return self.files.get(f"{self.folder}/{subdirectory}" if subdirectory else self.folder, [])
+
+    def exists(self, path: str) -> bool:
+        directory, _, name = path.rpartition("/")
+        known = self._folded.get(directory)
+        # A plain name missing from the listing does not exist. Anything else (another
+        # folder, accents the file system may normalise, "..") is left to the disk.
+        if known is None or not name.isascii() or name in ("", ".", ".."):
+            return os.path.exists(path)
+        return name.lower() in known and (name in self.files[directory] or os.path.exists(path))
+
+    def is_file(self, path: str) -> bool:
+        if path.rpartition("/")[0] not in self.files:
+            return os.path.isfile(path)
+        return self.exists(path) and path not in self.files
+
+    def fingerprint(self, salt: str, *, settled_before_ns: int) -> str:
+        """Empty when the folder must be read again next time: it could not be listed, or a
+        file is so new that a second edit could still get the same time."""
+        if not self.readable or any(mtime >= settled_before_ns for _path, mtime, _size in self._stamps):
+            return ""
+        return _digest(salt, self.folder, sorted(self.files.items()), sorted(self._stamps))
+
+
+def _digest(*parts: Any) -> str:
+    return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
+
+
+def _path_exists(path: Path | str, listing: FolderListing | None) -> bool:
+    return listing.exists(str(path)) if listing is not None else os.path.exists(path)
+
+
+def _path_is_file(path: Path, listing: FolderListing | None) -> bool:
+    return listing.is_file(str(path)) if listing is not None else path.is_file()
+
+
 def _existing_path(value: Any) -> Path | None:
     if not value:
         return None
@@ -304,11 +502,16 @@ def _existing_path(value: Any) -> Path | None:
         return None
 
 
-def _existing_or_rebased_path(value: Any, folder: Path | None) -> Path | None:
-    path = _existing_path(value)
+def _existing_or_rebased_path(value: Any, folder: Path | None, listing: FolderListing | None = None) -> Path | None:
+    if not value:
+        return None
+    if listing is not None and str(value).startswith(listing.folder + "/"):
+        path = Path(str(value)) if listing.exists(str(value)) else None
+    else:
+        path = _existing_path(value)
     if path is not None:
         return path
-    if not value or folder is None:
+    if folder is None:
         return None
     try:
         rel = Path(str(value))
@@ -326,7 +529,7 @@ def _existing_or_rebased_path(value: Any, folder: Path | None) -> Path | None:
         candidates.append(folder / rel.name)
     for candidate in candidates:
         try:
-            if candidate.exists():
+            if _path_exists(candidate, listing):
                 return candidate
         except OSError:
             continue
@@ -411,6 +614,7 @@ def _audio_from_data(
     *,
     scan_folder: bool = True,
     validate: bool = True,
+    listing: FolderListing | None = None,
 ) -> Path | None:
     paths = data.get("paths")
     if isinstance(paths, dict):
@@ -428,15 +632,16 @@ def _audio_from_data(
                     # A file renamed after packaging leaves a stale name in the metadata.
                     # Prefer the audio really in the folder; keep the name if there is none
                     # (the vault may just be offline).
-                    if folder and scan_folder and not candidate.is_file():
-                        return _folder_audio(folder) or candidate
+                    if folder and scan_folder and not _path_is_file(candidate, listing):
+                        return _folder_audio(folder, listing) or candidate
                     return candidate
-    return _folder_audio(folder) if folder and scan_folder else None
+    return _folder_audio(folder, listing) if folder and scan_folder else None
 
 
-def _folder_audio(folder: Path) -> Path | None:
+def _folder_audio(folder: Path, listing: FolderListing | None = None) -> Path | None:
     # Skip macOS "._name.m4a" shadows: on network volumes they sit beside the real file.
-    return next((p for p in sorted(folder.glob("*.m4a")) if not p.name.startswith("._")), None)
+    names = (listing or FolderListing(folder)).names()
+    return next((folder / n for n in names if n.endswith(".m4a") and not n.startswith("._")), None)
 
 
 def _coerce_sidecar_mode(*, load_sidecars: bool, sidecar_mode: SidecarMode | None = None) -> SidecarMode:
@@ -447,12 +652,18 @@ def _coerce_sidecar_mode(*, load_sidecars: bool, sidecar_mode: SidecarMode | Non
     return "full" if load_sidecars else "none"
 
 
-def _associated_videos(folder: Path | None, data: dict[str, Any], *, load_sidecars: bool = True) -> tuple[AssociatedVideo, ...]:
+def _associated_videos(
+    folder: Path | None,
+    data: dict[str, Any],
+    *,
+    load_sidecars: bool = True,
+    listing: FolderListing | None = None,
+) -> tuple[AssociatedVideo, ...]:
     manifest_path = None
     paths = data.get("paths")
-    if isinstance(paths, dict):
+    if load_sidecars and isinstance(paths, dict):
         manifest_path = _existing_or_rebased_path(paths.get("associated_videos_manifest"), folder)
-    if manifest_path is None and folder:
+    if load_sidecars and manifest_path is None and folder:
         candidate = folder / "associated_videos_manifest.json"
         manifest_path = candidate if candidate.exists() else None
     records: list[dict[str, Any]] = []
@@ -478,7 +689,7 @@ def _associated_videos(folder: Path | None, data: dict[str, Any], *, load_sideca
                 records = []
     videos = []
     def video_asset_path(value: Any) -> Path | None:
-        path = _existing_or_rebased_path(value, folder)
+        path = _existing_or_rebased_path(value, folder, listing)
         if path is not None or not value or folder is None:
             return path
         try:
@@ -489,7 +700,7 @@ def _associated_videos(folder: Path | None, data: dict[str, Any], *, load_sideca
             return None
         candidate = folder / "videos" / name
         try:
-            return candidate if candidate.exists() else None
+            return candidate if _path_exists(candidate, listing) else None
         except OSError:
             return None
 
@@ -517,16 +728,22 @@ def _associated_videos(folder: Path | None, data: dict[str, Any], *, load_sideca
     return tuple(videos)
 
 
-def _video_manifest_context(folder: Path | None, data: dict[str, Any], *, load_sidecars: bool = True) -> dict[str, str]:
+def _video_manifest_context(
+    folder: Path | None,
+    data: dict[str, Any],
+    *,
+    load_sidecars: bool = True,
+    listing: FolderListing | None = None,
+) -> dict[str, str]:
     if not load_sidecars:
         return {}
     manifest_path = None
     paths = data.get("paths")
     if isinstance(paths, dict):
-        manifest_path = _existing_or_rebased_path(paths.get("associated_videos_manifest"), folder)
+        manifest_path = _existing_or_rebased_path(paths.get("associated_videos_manifest"), folder, listing)
     if manifest_path is None and folder:
         candidate = folder / "associated_videos_manifest.json"
-        manifest_path = candidate if candidate.exists() else None
+        manifest_path = candidate if _path_exists(candidate, listing) else None
     if manifest_path is None:
         return {}
     try:
@@ -542,13 +759,20 @@ def _video_manifest_context(folder: Path | None, data: dict[str, Any], *, load_s
     }
 
 
-def _transcript_context(folder: Path | None, data: dict[str, Any], *, load_sidecars: bool = True) -> dict[str, Any]:
+def _transcript_context(
+    folder: Path | None,
+    data: dict[str, Any],
+    *,
+    load_sidecars: bool = True,
+    listing: FolderListing | None = None,
+) -> dict[str, Any]:
     paths = data.get("paths")
     transcript_path = None
     if isinstance(paths, dict):
         transcript_path = _existing_or_rebased_path(
             paths.get("transcript") or paths.get("speech_transcript"),
             folder,
+            listing,
         )
     v2 = data.get("speech_transcript_v2")
     v2_texts: list[str] = []
@@ -591,7 +815,7 @@ def _transcript_context(folder: Path | None, data: dict[str, Any], *, load_sidec
     if transcript_path is None and folder:
         for name in ("transcript.json", "sound_transcript.json", "speech_transcript.json"):
             candidate = folder / name
-            if candidate.exists():
+            if _path_exists(candidate, listing):
                 transcript_path = candidate
                 break
     payload: dict[str, Any] = {}
@@ -628,6 +852,7 @@ def _artwork_from_data(
     *,
     scan_folder: bool = True,
     validate: bool = True,
+    listing: FolderListing | None = None,
 ) -> Path | None:
     paths = data.get("paths")
     if isinstance(paths, dict):
@@ -661,25 +886,28 @@ def _artwork_from_data(
                     if candidate is not None:
                         return candidate
     if folder and scan_folder:
-        for pattern in ("artwork.*", "cover.*", "cover-art.*", "sound-artwork.*", "music-artwork.*", "thumbnail.*"):
-            for candidate in sorted(folder.glob(pattern)):
-                if candidate.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} and candidate.is_file():
-                    return candidate
+        names = (listing or FolderListing(folder)).names()
+        for prefix in ("artwork.", "cover.", "cover-art.", "sound-artwork.", "music-artwork.", "thumbnail."):
+            for name in names:
+                if name.startswith(prefix) and name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    if _path_is_file(folder / name, listing):
+                        return folder / name
     return None
 
 
-def _evidence_images(folder: Path | None, videos: tuple[AssociatedVideo, ...]) -> tuple[Path, ...]:
+def _evidence_images(
+    folder: Path | None, videos: tuple[AssociatedVideo, ...], listing: FolderListing | None = None
+) -> tuple[Path, ...]:
     images: list[Path] = []
     if folder:
-        videos_dir = folder / "videos"
-        if videos_dir.exists():
-            images.extend(sorted(videos_dir.glob("*-music-page.jpg")))
-            images.extend(sorted(videos_dir.glob("*.jpg")))
+        names = (listing or FolderListing(folder)).names("videos")
+        images.extend(folder / "videos" / name for name in names if name.endswith("-music-page.jpg"))
+        images.extend(folder / "videos" / name for name in names if name.endswith(".jpg"))
     images.extend(video.screenshot_path for video in videos if video.screenshot_path is not None)
     deduped: list[Path] = []
     seen = set()
     for image in images:
-        if image not in seen and image.exists():
+        if image not in seen and _path_exists(image, listing):
             deduped.append(image)
             seen.add(image)
     return tuple(deduped)
@@ -719,6 +947,12 @@ def _merge_mutable_folder_metadata(catalog_data: dict[str, Any], folder: Path | 
     return merged
 
 
+def _subfolders(root: Path) -> list[Path]:
+    """Direct subfolders sorted by name, from one directory read (no stat per folder)."""
+    with os.scandir(root) as entries:
+        return [root / name for name in sorted(entry.name for entry in entries if entry.is_dir())]
+
+
 def inspect_catalog_stats(vault_root: Path) -> CatalogStats:
     vault_root = resolve_vault_root(vault_root)
     catalog_path = vault_root / "catalog" / "sounds.jsonl"
@@ -748,7 +982,7 @@ def inspect_catalog_stats(vault_root: Path) -> CatalogStats:
     packaged_sound_folders = 0
     if sounds_root.exists():
         try:
-            packaged_sound_folders = sum(1 for path in sounds_root.iterdir() if path.is_dir())
+            packaged_sound_folders = len(_subfolders(sounds_root))
         except OSError:
             packaged_sound_folders = 0
     unique_catalog_ids = len(set(music_ids))
@@ -761,35 +995,18 @@ def inspect_catalog_stats(vault_root: Path) -> CatalogStats:
     )
 
 
-def _iter_packaged_folder_metadata(vault_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+def _sound_folders(vault_root: Path) -> list[Path]:
     sounds_root = vault_root / "sounds"
     if not sounds_root.exists() and _looks_like_sounds_root(vault_root):
         sounds_root = vault_root
-    if not sounds_root.exists():
+    try:
+        return _subfolders(sounds_root)
+    except OSError:
         return []
-    rows: list[tuple[Path, dict[str, Any]]] = []
-    try:
-        folders = sorted(path for path in sounds_root.iterdir() if path.is_dir())
-    except OSError:
-        return rows
-    for folder in folders:
-        data = _folder_metadata(folder)
-        if data and _catalog_music_id(data):
-            rows.append((folder, data))
-    return rows
 
 
-def _sound_folder_lookup(vault_root: Path) -> dict[str, Path]:
-    sounds_root = vault_root / "sounds"
-    if not sounds_root.exists() and _looks_like_sounds_root(vault_root):
-        sounds_root = vault_root
-    if not sounds_root.exists():
-        return {}
+def _sound_folder_lookup(folders: list[Path]) -> dict[str, Path]:
     lookup: dict[str, Path] = {}
-    try:
-        folders = sorted(path for path in sounds_root.iterdir() if path.is_dir())
-    except OSError:
-        return lookup
     for folder in folders:
         music_id = folder.name.split(" -", 1)[0].strip()
         if music_id and music_id not in lookup:
@@ -805,6 +1022,8 @@ def _record_from_data(
     folder_lookup: dict[str, Path] | None = None,
     load_sidecars: bool = True,
     sidecar_mode: SidecarMode | None = None,
+    listing: FolderListing | None = None,
+    metadata_merged: bool = False,
 ) -> SoundRecord | None:
     music_id = _catalog_music_id(data)
     if not music_id:
@@ -813,18 +1032,20 @@ def _record_from_data(
     read_summary = mode in {"summary", "full"}
     read_full = mode == "full"
     folder = _folder_from_data(vault_root, music_id, data, folder_hint, folder_lookup, validate=read_full)
-    if read_summary:
+    if read_summary and not metadata_merged:
         data = _merge_mutable_folder_metadata(data, folder)
         folder = _folder_from_data(vault_root, music_id, data, folder_hint, folder_lookup, validate=read_full) or folder
-    audio = _audio_from_data(folder, data, scan_folder=read_summary, validate=read_full)
-    videos = _associated_videos(folder, data, load_sidecars=read_full)
+    if read_summary and folder is not None and (listing is None or listing.folder != str(folder)):
+        listing = FolderListing(folder)
+    audio = _audio_from_data(folder, data, scan_folder=read_summary, validate=read_full, listing=listing)
+    videos = _associated_videos(folder, data, load_sidecars=read_full, listing=listing)
     # Summary reads include the small manifest: its music_page_title carries the song
     # name, which the list shows when the visible title is only the creator's name.
-    manifest_context = _video_manifest_context(folder, data, load_sidecars=read_summary)
-    transcript_context = _transcript_context(folder, data, load_sidecars=read_summary)
+    manifest_context = _video_manifest_context(folder, data, load_sidecars=read_summary, listing=listing)
+    transcript_context = _transcript_context(folder, data, load_sidecars=read_summary, listing=listing)
     hashtags = _record_hashtags(data, videos)
-    artwork = _artwork_from_data(folder, data, scan_folder=read_summary, validate=read_full)
-    evidence_images = _evidence_images(folder, videos) if read_summary else ()
+    artwork = _artwork_from_data(folder, data, scan_folder=read_summary, validate=read_full, listing=listing)
+    evidence_images = _evidence_images(folder, videos, listing) if read_summary else ()
     video_count = _safe_int(data.get("associated_video_count"), default=len(videos))
     return SoundRecord(
         music_id=music_id,
@@ -930,15 +1151,38 @@ def build_record(vault_root: Path, data: dict[str, Any]) -> SoundRecord | None:
     return _record_from_data(resolve_vault_root(vault_root), data)
 
 
-def _index_worker_count() -> int:
-    raw = os.environ.get("SOUND_VAULT_INDEX_WORKERS", "").strip()
-    if raw:
-        try:
-            n = int(raw)
-            return max(1, min(64, n))
-        except ValueError:
-            pass
-    return 16
+_NETWORK_WORKERS = 24
+_SLOW_READ_SECONDS = 0.002  # per sound; a local disk takes about 0.1 ms
+
+
+def _index_worker_count() -> int | None:
+    """Fixed number of threads from the environment, or None to choose by measured speed."""
+    try:
+        return max(1, min(64, int(os.environ.get("SOUND_VAULT_INDEX_WORKERS", ""))))
+    except ValueError:
+        return None
+
+
+def _map_reads(read: Callable[[Any], Any], items: list[Any]) -> list[Any]:
+    """``[read(item) for item in items]``, with threads when the disk is what we wait for.
+
+    On a local disk Python itself is the slow part, and threads only make it slower. On a
+    network share each read waits, so as soon as a batch is slow the rest go to threads.
+    """
+    workers = _index_worker_count()
+    results: list[Any] = []
+    if workers is None or workers == 1:
+        while len(results) < len(items):
+            started = time.perf_counter()
+            batch = items[len(results) : len(results) + 16]
+            results += [read(item) for item in batch]
+            if workers is None and time.perf_counter() - started > _SLOW_READ_SECONDS * len(batch):
+                break
+    rest = items[len(results) :]
+    if rest:
+        with ThreadPoolExecutor(workers or _NETWORK_WORKERS, thread_name_prefix="sound-vault-build-index") as pool:
+            results += pool.map(read, rest)
+    return results
 
 
 def build_index(
@@ -947,81 +1191,139 @@ def build_index(
     load_sidecars: bool = True,
     sidecar_mode: SidecarMode | None = None,
 ) -> list[SoundRecord]:
+    return scan_index(vault_root, load_sidecars=load_sidecars, sidecar_mode=sidecar_mode).records
+
+
+@dataclass(frozen=True)
+class IndexScan:
+    """What a scan of the vault found."""
+
+    records: list[SoundRecord]  # new or changed sounds; every sound when nothing was known
+    fingerprints: dict[str, str]  # music_id -> fingerprint, for ``records``
+    unchanged_ids: set[str]  # sounds whose index row is still right
+
+
+@dataclass(frozen=True)
+class _Source:
+    """One place a sound comes from: a catalog row, or a packaged folder without one."""
+
+    folder: Path | None
+    row: dict[str, Any] | None = None
+    row_text: str = ""
+
+
+# A file changed this recently is read again next time: network shares can store times
+# in whole seconds or two, so a second quick edit might not move the time.
+_SETTLE_NS = 3_000_000_000
+
+
+def scan_index(
+    vault_root: Path,
+    *,
+    load_sidecars: bool = True,
+    sidecar_mode: SidecarMode | None = None,
+    known: Mapping[str, str] | None = None,
+) -> IndexScan:
+    """Read the vault. ``known`` maps fingerprints from an earlier scan to music IDs; a
+    folder that still has a known fingerprint is listed but its files are not read."""
     vault_root = resolve_vault_root(vault_root)
     mode = _coerce_sidecar_mode(load_sidecars=load_sidecars, sidecar_mode=sidecar_mode)
-    catalog_path = vault_root / "catalog" / "sounds.jsonl"
-    records: list[SoundRecord] = []
-    catalog_ids: set[str] = set()
-    folder_lookup = _sound_folder_lookup(vault_root)
+    known = known or {}
+    settled_before_ns = time.time_ns() - _SETTLE_NS
+    # Another app version or mode may read the same files differently. Probed durations
+    # depend on audio content, which fingerprints ignore.
+    salt = f"{__version__}:{mode}"
+    use_fingerprints = mode == "summary" and os.getenv("SOUND_VAULT_PROBE_AUDIO_DURATIONS") != "1"
+    folders = _sound_folders(vault_root)
+    folder_lookup = _sound_folder_lookup(folders)
 
-    catalog_rows: list[dict[str, Any]] = []
-    if catalog_path.exists():
-        with catalog_path.open("r", encoding="utf-8") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(data, dict):
-                    catalog_rows.append(data)
-
-    def _build_from_catalog(data: dict[str, Any]) -> SoundRecord | None:
-        return _record_from_data(
+    def read(source: _Source, *, reuse: bool = True) -> tuple[SoundRecord | None, str, str]:
+        """(record, fingerprint, music_id when unchanged)."""
+        data, folder = source.row, source.folder
+        if data is not None:
+            folder = _folder_from_data(vault_root, _catalog_music_id(data), data, None, folder_lookup, validate=False)
+        listing = FolderListing(folder) if folder is not None and mode != "none" else None
+        fingerprint = ""
+        if use_fingerprints:
+            row_salt = f"{salt}:{source.row_text}"
+            if listing is not None:
+                fingerprint = listing.fingerprint(row_salt, settled_before_ns=settled_before_ns)
+            else:
+                fingerprint = _digest(row_salt)
+            if reuse and fingerprint in known:
+                return None, fingerprint, known[fingerprint]
+        if data is None:
+            data = _folder_metadata(folder)
+            if _catalog_music_id(data) in catalog_ids:
+                return None, "", ""
+        record = _record_from_data(
             vault_root,
             data,
+            folder_hint=folder if source.row is None else None,
             folder_lookup=folder_lookup,
             load_sidecars=load_sidecars,
             sidecar_mode=mode,
+            listing=listing,
+            metadata_merged=source.row is None,
         )
+        if record is not None and fingerprint and not _is_self_contained(record, folder):
+            fingerprint = ""
+        return record, fingerprint, ""
 
-    if catalog_rows:
-        workers = _index_worker_count() if mode != "none" else 1
-        if workers > 1 and len(catalog_rows) > 8:
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix="sound-vault-build-index"
-            ) as pool:
-                built = list(pool.map(_build_from_catalog, catalog_rows))
-        else:
-            built = [_build_from_catalog(row) for row in catalog_rows]
-        for record in built:
-            if record is not None:
-                catalog_ids.add(record.music_id)
-                records.append(record)
+    def read_all(sources: list[_Source]) -> list[tuple[_Source, SoundRecord | None, str, str]]:
+        results = _map_reads(read, sources) if mode != "none" else [read(source) for source in sources]
+        return [(source, *result) for source, result in zip(sources, results)]
 
-    should_scan_packaged_folders = mode == "full" or not catalog_ids
-    if should_scan_packaged_folders:
-        packaged = [
-            (folder, data)
-            for folder, data in _iter_packaged_folder_metadata(vault_root)
-            if _catalog_music_id(data) not in catalog_ids
-        ]
+    catalog_ids: set[str] = set()
+    found = read_all([_Source(None, row, text) for row, text in _catalog_rows(vault_root)])
+    catalog_ids |= {record.music_id if record else same_id for _s, record, _f, same_id in found if record or same_id}
+    if mode == "full" or not catalog_ids:
+        found += read_all([_Source(folder) for folder in folders])
 
-        def _build_from_packaged(item: tuple[Path, dict[str, Any]]) -> SoundRecord | None:
-            folder, data = item
-            return _record_from_data(
-                vault_root,
-                data,
-                folder_hint=folder,
-                folder_lookup=folder_lookup,
-                load_sidecars=load_sidecars,
-                sidecar_mode=mode,
-            )
+    # Two sources for one sound: the newest wins, so the unchanged one must be read too.
+    counts = Counter(record.music_id if record else same_id for _s, record, _f, same_id in found)
+    records: list[SoundRecord] = []
+    fingerprints: dict[int, str] = {}
+    unchanged_ids: set[str] = set()
+    for source, record, fingerprint, same_id in found:
+        if same_id and counts[same_id] == 1:
+            unchanged_ids.add(same_id)
+            continue
+        if same_id:
+            record, fingerprint, _ = read(source, reuse=False)
+        if record is not None:
+            records.append(record)
+            fingerprints[id(record)] = fingerprint
+    kept = _deduplicate_records(records)
+    return IndexScan(kept, {record.music_id: fingerprints[id(record)] for record in kept}, unchanged_ids)
 
-        if packaged:
-            workers = _index_worker_count() if mode != "none" else 1
-            if workers > 1 and len(packaged) > 8:
-                with ThreadPoolExecutor(
-                    max_workers=workers, thread_name_prefix="sound-vault-build-pkg"
-                ) as pool:
-                    built = list(pool.map(_build_from_packaged, packaged))
-            else:
-                built = [_build_from_packaged(item) for item in packaged]
-            for record in built:
-                if record is not None:
-                    records.append(record)
-    return _deduplicate_records(records)
+
+def _catalog_rows(vault_root: Path) -> list[tuple[dict[str, Any], str]]:
+    catalog_path = vault_root / "catalog" / "sounds.jsonl"
+    rows: list[tuple[dict[str, Any], str]] = []
+    if not catalog_path.exists():
+        return rows
+    with catalog_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(data, dict):
+                rows.append((data, line))
+    return rows
+
+
+def _is_self_contained(record: SoundRecord, folder: Path | None) -> bool:
+    """True when every file the record found is inside ``folder``, so that the folder's
+    fingerprint covers all of them."""
+    paths = [record.folder_path, record.transcript_path, *record.evidence_images]
+    paths += [path for video in record.associated_videos for path in (video.video_path, video.screenshot_path)]
+    inside = f"{folder}/"
+    return all(path is None or f"{path}/".startswith(inside) for path in paths)
+
 
 def _deduplicate_records(records: list[SoundRecord]) -> list[SoundRecord]:
     latest_by_id: dict[str, SoundRecord] = {}

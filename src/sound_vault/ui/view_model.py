@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -24,11 +25,11 @@ from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
 from sound_vault.vault.indexer import (
     CatalogStats,
     SoundRecord,
-    build_index,
     build_record,
     hydrate_record,
     inspect_catalog_stats,
     resolve_vault_root,
+    scan_index,
     transcript_state,
 )
 from sound_vault.vault.library_collections import LibraryBin, LibraryCollectionsStore
@@ -105,12 +106,29 @@ class LibraryViewModel:
             pass
 
     def rebuild_index(self) -> int:
+        """Read every sound folder again and replace the index."""
+        return self._index_vault(known={})
+
+    def update_index(self) -> int:
+        """Bring the index up to date, reading only folders that changed since the last
+        scan. Gives the same index as :meth:`rebuild_index`."""
+        try:
+            known = self.db.fingerprints()
+        except sqlite3.Error as exc:  # an unreadable index: replace it
+            write_event("index.fingerprints_unreadable", **exception_fields(exc))
+            known = {}
+        return self._index_vault(known=known)
+
+    def _index_vault(self, *, known: dict[str, str]) -> int:
+        """``known``: music_id -> folder fingerprint for every row now in the index."""
+        incremental = any(known.values())
         write_event(
             "index.rebuild_start",
             vault_root=str(self.vault_root),
             index_path=str(self.index_path),
             load_sidecars=self.load_sidecars,
             sidecar_mode=self.sidecar_mode or "",
+            incremental=incremental,
         )
         try:
             catalog_stats = inspect_catalog_stats(self.vault_root)
@@ -123,20 +141,40 @@ class LibraryViewModel:
                 malformed_rows=catalog_stats.malformed_rows,
                 packaged_sound_folders=catalog_stats.packaged_sound_folders,
             )
-            records = build_index(self.vault_root, load_sidecars=self.load_sidecars, sidecar_mode=self.sidecar_mode)
-            write_event("index.records_built", vault_root=str(self.vault_root), records=len(records))
+            scan = scan_index(
+                self.vault_root,
+                load_sidecars=self.load_sidecars,
+                sidecar_mode=self.sidecar_mode,
+                known={fingerprint: music_id for music_id, fingerprint in known.items() if fingerprint},
+            )
+            total = len(scan.records) + len(scan.unchanged_ids)
+            write_event(
+                "index.records_built", vault_root=str(self.vault_root), records=total, unchanged=len(scan.unchanged_ids)
+            )
+            changed = {record.music_id: record for record in scan.records}
+            for record in scan.records:
+                record.has_playable_pointer  # noqa: B018 - remembered, so the list need not work it out
+            unloaded = scan.unchanged_ids - self._records_by_id.keys()
+            unchanged = {record.music_id: record for record in self.db.get_many(list(unloaded))}
             with self._lock:
                 self._catalog_stats = catalog_stats
-                self._records_by_id = {record.music_id: record for record in records}
-                self.db.rebuild(records)
-            write_event("index.db_rebuilt", index_path=str(self.index_path), records=len(records))
-            return len(records)
+                if incremental:
+                    gone = known.keys() - scan.unchanged_ids - changed.keys()
+                    self.db.delete_many(list(gone))
+                    self.db.upsert_many(scan.records, scan.fingerprints)
+                    current = {k: v for k, v in self._records_by_id.items() if k not in gone}
+                    self._records_by_id = {**unchanged, **current, **changed}
+                else:
+                    self.db.rebuild(scan.records, scan.fingerprints)
+                    self._records_by_id = changed
+            write_event("index.db_rebuilt", index_path=str(self.index_path), records=total)
+            return total
         except Exception as exc:
             write_event("index.rebuild_exception", **exception_fields(exc))
             raise
 
-    def rebuild_index_async(self) -> Future[int]:
-        return self._executor.submit(self.rebuild_index)
+    def rebuild_index_async(self, *, full: bool = True) -> Future[int]:
+        return self._executor.submit(self.rebuild_index if full else self.update_index)
 
     @staticmethod
     def play_target_for(record: SoundRecord) -> Path | str | None:
@@ -164,16 +202,23 @@ class LibraryViewModel:
         media_filter: str = "all",
         status_filter: str = "all",
         usage_filter: str = "all",
+        ordered: bool = True,
     ) -> list[SoundRecord]:
+        """Matching sounds, newest first; in no set order with ``ordered=False`` (faster)."""
         # IDs only, then records from the in-memory cache: decoding every row on each
         # keystroke was ~2 s for a 20k-sound library. Only cache misses hit the DB.
         ids = self.db.search_ids(
             query,
+            ordered=ordered,
             duration_filter=duration_filter,
             media_filter=media_filter,
             status_filter=status_filter,
             usage_filter=usage_filter,
         )
+        with self._lock:
+            cached = [self._records_by_id.get(music_id) for music_id in ids]
+        if all(cached):
+            return cached
         with self._lock:
             missing = [music_id for music_id in ids if music_id not in self._records_by_id]
         fetched = {record.music_id: record for record in self.db.get_many(missing)} if missing else {}
