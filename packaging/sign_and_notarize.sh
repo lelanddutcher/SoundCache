@@ -54,7 +54,7 @@ find "$APP" -type f \( -name "*.dylib" -o -name "*.so" \) -print0 \
     done
 
 echo ">> Signing other nested Mach-O executables (node / ffmpeg / yt-dlp / Chromium helpers)"
-find "$APP" -type f -perm -u+x -print0 \
+find "$APP" -type f -perm -u+x -not -path "*/SongID.app/*" -print0 \
   | while IFS= read -r -d '' f; do
       ftype="$(file -b "$f")"
       case "$ftype" in
@@ -77,7 +77,7 @@ echo ">> Signing nested .framework / helper .app bundles (deepest first)"
 # depth descending.
 while IFS= read -r -d '' b; do
   printf '%d\t%s\0' "$(printf '%s' "$b" | tr -cd '/' | wc -c)" "$b"
-done < <(find "$APP" -type d \( -name "*.framework" -o -name "*.app" \) -not -path "$APP" -print0) \
+done < <(find "$APP" -type d \( -name "*.framework" -o -name "*.app" \) -not -path "$APP" -not -name SongID.app -print0) \
   | sort -z -rn -k1,1 \
   | while IFS=$'\t' read -r -d '' _depth b; do
       case "$b" in
@@ -95,6 +95,12 @@ done < <(find "$APP" -type d \( -name "*.framework" -o -name "*.app" \) -not -pa
           csign --force --timestamp --options runtime --sign "$IDENTITY" "$b" ;;
       esac
     done
+
+SONGID="$APP/Contents/Helpers/SongID.app"
+if [ -d "$SONGID" ]; then
+  echo ">> Signing the song helper (no entitlements: it runs no JIT)"
+  csign --force --timestamp --options runtime --sign "$IDENTITY" "$SONGID"
+fi
 
 echo ">> Signing the outer .app (with entitlements + hardened runtime + timestamp)"
 csign --force --timestamp --options runtime \

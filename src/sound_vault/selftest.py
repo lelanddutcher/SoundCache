@@ -8,6 +8,7 @@ checks what a release needs:
 - in a frozen app: the bundled node / ffmpeg / ffprobe exist and run, and the bundled
   Chromium is where Playwright will look;
 - waveform + BPM analysis decodes a synthetic 120 BPM click track through ffmpeg;
+- the song helper makes and compares sound prints;
 - the main window builds, shows and closes on a throwaway vault (offscreen).
 
 Prints one JSON report and exits 0 only if every check passed.
@@ -121,6 +122,43 @@ def _analysis() -> dict[str, Any]:
     return {"bpm": result.bpm, "peaks": len(result.peaks)}
 
 
+def _song_helper() -> dict[str, Any]:
+    """The bundled helper makes a sound print and compares it. It does not ask Shazam."""
+    import platform
+
+    import numpy as np
+
+    from sound_vault.workers.songid import SongID
+
+    helper = SongID()
+    if not helper.available:
+        if getattr(sys, "frozen", False) and int(platform.mac_ver()[0].split(".")[0]) >= 14:
+            raise RuntimeError("frozen app has no song helper (run packaging/build_songid.sh)")
+        return {"available": False}
+    rate = 44_100
+    random = np.random.default_rng(1)
+    t = np.arange(rate * 9) / rate
+    tune = sum(np.sin(2 * np.pi * 110 * 2 ** (random.integers(0, 36, 36).repeat(rate // 4) / 12) * t) for _ in range(3)) / 4
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            prints = []
+            for name in ("a", "b"):
+                path = Path(tmp) / f"{name}.wav"
+                with wave.open(str(path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(rate)
+                    w.writeframes((tune * 30000).astype("<i2").tobytes())
+                prints.append(Path(tmp) / f"{name}.plist")
+                helper.read(path, print_to=prints[-1])
+            pairs = helper.match(prints)
+    finally:
+        helper.close()
+    if len(pairs) != 2:
+        raise RuntimeError(f"two copies of one sound gave {len(pairs)} matches, not 2")
+    return {"available": True, "matches": len(pairs)}
+
+
 def _window() -> dict[str, Any]:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     for flag in (
@@ -160,6 +198,7 @@ def run_self_test() -> int:
     _check(report, "imports", _imports)
     _check(report, "bundled_tools", _bundled_tools)
     _check(report, "analysis", _analysis)
+    _check(report, "song_helper", _song_helper)
     _check(report, "window", _window)
     ok = all(v.get("ok") for v in report.values() if isinstance(v, dict))
     report["ok"] = ok
