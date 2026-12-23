@@ -99,19 +99,21 @@ def _youtube_support() -> dict[str, Any]:
     """YouTube downloads need yt-dlp's puzzle scripts and a JavaScript program to run them."""
     import yt_dlp
     from yt_dlp.dependencies import yt_dlp_ejs
+    from yt_dlp.extractor.youtube.jsc._builtin.vendor import _info
 
     from sound_vault.ingest import youtube_auth
     from sound_vault.ingest.download import JS_RUNTIMES
 
     with yt_dlp.YoutubeDL({"quiet": True, "js_runtimes": JS_RUNTIMES}) as ydl:
         found = {name: r.info.version for name, r in ydl._js_runtimes.items() if r is not None and r.info is not None and r.info.supported}
+    scripts = getattr(yt_dlp_ejs, "version", None)
     login = Path(youtube_auth.login_command()[1])
     if getattr(sys, "frozen", False):
-        if "node" not in found or yt_dlp_ejs is None:
-            raise RuntimeError(f"YouTube puzzles can't be solved: runtimes {found}, scripts {yt_dlp_ejs}")
+        if "node" not in found or scripts != _info.VERSION:  # yt-dlp accepts only the fitting version
+            raise RuntimeError(f"YouTube puzzles can't be solved: runtimes {found}, scripts {scripts}, not {_info.VERSION}")
         if not login.exists():
             raise RuntimeError(f"YouTube login script missing at {login}")
-    return {"runtimes": found, "scripts": getattr(yt_dlp_ejs, "version", None)}
+    return {"runtimes": found, "scripts": scripts, "wanted": _info.VERSION}
 
 
 def _analysis() -> dict[str, Any]:
