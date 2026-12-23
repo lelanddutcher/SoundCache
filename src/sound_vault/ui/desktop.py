@@ -93,7 +93,7 @@ from PySide6.QtWidgets import (
 )
 
 from sound_vault.diagnostics import exception_fields, write_event
-from sound_vault.ingest import shortcut_builder, tiktok_auth
+from sound_vault.ingest import shortcut_builder, tiktok_auth, youtube_auth
 from sound_vault.ingest.errors import humanize_failure
 from sound_vault.ingest.factory import ensure_media_tools_on_path
 from sound_vault.net import ssl_context
@@ -755,8 +755,9 @@ class TikTokStatusBadge(QFrame):
 
     clicked = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, name: str = "TikTok") -> None:
         super().__init__(parent)
+        self._name = name
         self.setObjectName("pairingCard")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         lay = QHBoxLayout(self)
@@ -779,10 +780,10 @@ class TikTokStatusBadge(QFrame):
         lay.addLayout(col, 1)
         lay.addWidget(self._check, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    def set_status(self, status: "tiktok_auth.TikTokAuthStatus") -> None:
+    def set_status(self, status: "tiktok_auth.SessionStatus") -> None:
         self._check.setVisible(status.connected)
         if status.connected:
-            self._title.setText("TikTok connected")
+            self._title.setText(f"{self._name} connected")
             if status.days_left is not None and status.expiring_soon:
                 self._sub.setText(f"session expires in {status.days_left}d — tap to renew")
             elif status.days_left is not None:
@@ -791,8 +792,8 @@ class TikTokStatusBadge(QFrame):
                 self._sub.setText("ready to grab sounds")
             self._icon.set_color(CYAN)
         else:
-            self._title.setText("Connect TikTok")
-            self._sub.setText("tap to sign in")
+            self._title.setText(f"Connect {self._name}" if self._name == "TikTok" else f"{self._name} not connected")
+            self._sub.setText("tap to sign in" if self._name == "TikTok" else "only needed when YouTube asks for a login")
             self._icon.set_color(MUTED)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override
@@ -801,55 +802,72 @@ class TikTokStatusBadge(QFrame):
         super().mousePressEvent(event)
 
 
-class _TikTokLoginWorker(QThread):
-    """Runs the interactive (headed) TikTok login off the UI thread; the user
-    signs in on TikTok's own page in the window it opens."""
+class _LoginWorker(QThread):
+    """Runs the login of one site off the UI thread; the user signs in on the site's own page
+    in the window it opens."""
 
     loginFinished = Signal(bool, str)  # (connected, message)
     progress = Signal(str)             # status text while preparing (e.g. browser download)
+
+    def __init__(self, auth, name: str, parent=None) -> None:
+        super().__init__(parent)
+        self.auth, self.name = auth, name
+        self._process: subprocess.Popen[str] | None = None
+        self._stopped = False
+
+    def stop(self) -> None:
+        """Close the login window."""
+        self._stopped = True
+        if self._process is not None:
+            self._process.terminate()
 
     def run(self) -> None:
         ensure_media_tools_on_path()  # a Finder-launched GUI has a stripped PATH → node must resolve
         # First run on a fresh machine: download Chromium into the Playwright cache.
         # The .app bundles node + the Playwright driver, but not the ~1.5GB browser.
-        if not tiktok_auth.chromium_installed():
+        if not self.auth.chromium_installed():
             self.progress.emit("Setting up the browser (one-time, ~150 MB)… this can take a minute.")
             try:
                 inst = subprocess.run(
-                    tiktok_auth.chromium_install_command(), cwd=str(tiktok_auth.project_cwd()),
+                    self.auth.chromium_install_command(), cwd=str(self.auth.project_cwd()),
                     text=True, capture_output=True, timeout=900, check=False,
                 )
             except FileNotFoundError:
-                self.loginFinished.emit(False, "Could not find Node.js — install it (brew install node) to connect TikTok.")
+                self.loginFinished.emit(False, f"Could not find Node.js — install it (brew install node) to connect {self.name}.")
                 return
             except subprocess.TimeoutExpired:
                 self.loginFinished.emit(False, "Browser download timed out — check your connection and try again.")
                 return
-            if inst.returncode != 0 and not tiktok_auth.chromium_installed():
+            if inst.returncode != 0 and not self.auth.chromium_installed():
                 self.loginFinished.emit(False, "Couldn't set up the browser. " + (inst.stderr or "")[-200:])
                 return
-        self.progress.emit("Opening a TikTok login window… sign in there, then come back.")
-        cmd = tiktok_auth.login_command()
+        if self._stopped:
+            self.loginFinished.emit(False, "")
+            return
+        cmd = self.auth.login_command()
         try:
-            result = subprocess.run(
-                cmd, cwd=str(tiktok_auth.project_cwd()), text=True, capture_output=True,
-                timeout=360, check=False,
+            self._process = subprocess.Popen(
+                cmd, cwd=str(self.auth.project_cwd()), text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
             )
+            _out, stderr = self._process.communicate(timeout=660)
         except FileNotFoundError:
-            self.loginFinished.emit(False, "Could not find Node.js — install it (brew install node) to connect TikTok.")
+            self.loginFinished.emit(False, f"Could not find Node.js — install it (brew install node) to connect {self.name}.")
             return
         except subprocess.TimeoutExpired:
-            self.loginFinished.emit(tiktok_auth.connection_status().connected, "Login timed out — try again.")
+            self._process.terminate()
+            self.loginFinished.emit(self.auth.connection_status().connected, "Login timed out — try again.")
             return
         except Exception as exc:  # noqa: BLE001 - surface to UI
             self.loginFinished.emit(False, f"{type(exc).__name__}: {exc}")
             return
-        status = tiktok_auth.connection_status()
-        if status.connected:
-            tiktok_auth.harden_state_file()  # ensure the saved session is 0600
+        code = self._process.returncode
+        if code == 0 and self.auth.connection_status().connected:
+            self.auth.harden_state_file()  # ensure the saved session is 0600
             self.loginFinished.emit(True, "")
             return
-        stderr = result.stderr or ""
+        if self._stopped:
+            self.loginFinished.emit(False, "")
+            return
         if "Cannot find module" in stderr and "playwright" in stderr.lower():
             self.loginFinished.emit(
                 False, "Playwright isn't installed. In the Sound Cache folder run: npm install"
@@ -858,9 +876,9 @@ class _TikTokLoginWorker(QThread):
             self.loginFinished.emit(
                 False, "The browser isn't installed. Run: npx playwright install chromium"
             )
-        elif result.returncode == 6:
-            self.loginFinished.emit(False, "The login window was closed before sign-in finished.")
-        elif result.returncode == 7:
+        elif code == 6:
+            self.loginFinished.emit(False, "The login window was closed before the sign-in was finished.")
+        elif code == 7:
             self.loginFinished.emit(False, "Timed out waiting for sign-in.")
         else:
             tail = stderr.strip().splitlines()[-1:] or [""]
@@ -871,34 +889,42 @@ class TikTokConnectDialog(QDialog):
     """First-run onboarding: explain *why* a logged-in TikTok session is needed,
     then connect one via a real login window (or import an existing session)."""
 
+    auth = tiktok_auth
+    NAME = "TikTok"
+    WHY = (
+        "Sound Cache saves the real audio of a TikTok sound, not a screen recording."
+        "<ul style='margin-left:0; -qt-list-indent:1'>"
+        "<li style='margin-bottom:6px'>TikTok only gives that audio to a logged-in "
+        "browser, so Sound Cache uses your TikTok session to fetch the sounds you save.</li>"
+        "<li style='margin-bottom:6px'>You sign in on TikTok's own page. Sound Cache "
+        "<b>never sees your password</b>. Only the session is saved, on this Mac.</li>"
+        "<li>Sessions expire after a while. Reconnect when they do.</li></ul>"
+    )
+    OPENING = "Opening a TikTok login window… sign in there, then come back. This window updates automatically."
+    WITHOUT = "Sound Cache won't be able to fetch new sounds until you reconnect."
+    FILE_KIND = "Login state (*.json)"
+    FILE_HINT = "Advanced: use an existing Playwright storageState.json"
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Connect TikTok")
+        self.setWindowTitle(f"Connect {self.NAME}")
         self.setFixedWidth(520)
-        self._worker: _TikTokLoginWorker | None = None
+        self._worker: _LoginWorker | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(14)
 
-        lead = QLabel("Connect your TikTok account")
+        lead = QLabel(f"Connect your {self.NAME} account")
         lead.setObjectName("previewTitle")
         layout.addWidget(lead)
 
-        why = QLabel(
-            "Sound Cache saves the real audio of a TikTok sound, not a screen recording."
-            "<ul style='margin-left:0; -qt-list-indent:1'>"
-            "<li style='margin-bottom:6px'>TikTok only gives that audio to a logged-in "
-            "browser, so Sound Cache uses your TikTok session to fetch the sounds you save.</li>"
-            "<li style='margin-bottom:6px'>You sign in on TikTok's own page. Sound Cache "
-            "<b>never sees your password</b>. Only the session is saved, on this Mac.</li>"
-            "<li>Sessions expire after a while. Reconnect when they do.</li></ul>"
-        )
+        why = QLabel(self.WHY)
         why.setWordWrap(True)
         why.setObjectName("onboardBody")
         layout.addWidget(why)
 
-        self.status_badge = TikTokStatusBadge()
+        self.status_badge = TikTokStatusBadge(name=self.NAME)
         layout.addWidget(self.status_badge)
 
         self.detail = QLabel("")
@@ -911,7 +937,7 @@ class TikTokConnectDialog(QDialog):
         self.disconnect_btn = QPushButton("Disconnect")
         self.disconnect_btn.setObjectName("cautionButton")
         self.disconnect_btn.clicked.connect(self._confirm_disconnect)
-        self.connect_btn = QPushButton("Connect TikTok account →")
+        self.connect_btn = QPushButton(f"Connect {self.NAME} account →")
         self.connect_btn.setObjectName("primaryButton")
         self.connect_btn.clicked.connect(self.start_login)
         close = QPushButton("Done")
@@ -927,11 +953,11 @@ class TikTokConnectDialog(QDialog):
         privacy = QLabel("Saved only on this Mac, readable only by you.")
         privacy.setWordWrap(True)
         privacy.setObjectName("muted")
-        privacy.setToolTip(str(tiktok_auth.state_path()))
+        privacy.setToolTip(str(self.auth.state_path()))
         self.import_btn = QToolButton()
         self.import_btn.setObjectName("linkButton")
         self.import_btn.setText("Import a login file…")
-        self.import_btn.setToolTip("Advanced: use an existing Playwright storageState.json")
+        self.import_btn.setToolTip(self.FILE_HINT)
         self.import_btn.clicked.connect(self.import_state)
         footer.addWidget(privacy, 1, Qt.AlignmentFlag.AlignVCenter)
         footer.addWidget(self.import_btn, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -945,14 +971,13 @@ class TikTokConnectDialog(QDialog):
 
     def _confirm_disconnect(self) -> None:
         answer = QMessageBox.question(
-            self, "Disconnect TikTok?",
-            "Sound Cache won't be able to fetch new sounds until you reconnect.",
+            self, f"Disconnect {self.NAME}?", self.WITHOUT,
         )
         if answer == QMessageBox.StandardButton.Yes:
             self.disconnect_state()
 
     def _refresh(self) -> None:
-        status = tiktok_auth.connection_status()
+        status = self.auth.connection_status()
         self.status_badge.set_status(status)
         # The card already says "session active"; the line below only carries news.
         self.detail.setText("" if status.connected else status.reason)
@@ -966,43 +991,42 @@ class TikTokConnectDialog(QDialog):
                 button.style().unpolish(button)
                 button.style().polish(button)
         self.disconnect_btn.setEnabled(status.connected)
-        self.connect_btn.setText("Reconnect TikTok →" if status.connected else "Connect TikTok account →")
+        self.connect_btn.setText(f"Reconnect {self.NAME} →" if status.connected else f"Connect {self.NAME} account →")
 
     def start_login(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self._worker is not None:
+            self._worker.stop()  # the button says Cancel now
             return
-        self.connect_btn.setEnabled(False)
+        self.connect_btn.setText("Cancel")
         self.import_btn.setEnabled(False)
-        self._say(
-            "Opening a TikTok login window… sign in there, then come back. "
-            "This window updates automatically."
-        )
-        self._worker = _TikTokLoginWorker(self)
+        self._say(self.OPENING)
+        self._worker = _LoginWorker(self.auth, self.NAME, self)
         self._worker.loginFinished.connect(self._on_login_finished)
         self._worker.progress.connect(self._say)
         self._worker.start()
 
     def _on_login_finished(self, connected: bool, message: str) -> None:
-        self._worker = None
-        self.connect_btn.setEnabled(True)
+        worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.finished.connect(worker.deleteLater)
         self.import_btn.setEnabled(True)
         self._refresh()
         if connected:
-            self._say("✓ TikTok connected. You can close this and import your sounds.")
+            self._say(f"✓ {self.NAME} connected. You can close this and import your sounds.")
         elif message:
             self._say(message)
 
     def import_state(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import TikTok login (storageState.json)", "", "Login state (*.json)"
+            self, f"Import {self.NAME} login", "", self.FILE_KIND
         )
         if not path:
             return
         src = Path(path)
-        if not tiktok_auth.is_valid_state_file(src):
-            self._say("That file isn't a valid logged-in TikTok session.")
+        if not self.auth.is_valid_state_file(src):
+            self._say(f"That file isn't a valid logged-in {self.NAME} session.")
             return
-        dst = tiktok_auth.state_path()
+        dst = self.auth.state_path()
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -1011,18 +1035,39 @@ class TikTokConnectDialog(QDialog):
             self._say(f"Could not import: {exc}")
             return
         self._refresh()
-        self._say("✓ Imported a TikTok session.")
+        self._say(f"✓ Imported a {self.NAME} session.")
 
     def disconnect_state(self) -> None:
-        tiktok_auth.disconnect()
+        self.auth.disconnect()
         self._refresh()
         self._say("Disconnected. Reconnect whenever you want to grab more sounds.")
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        worker = self._worker
-        if worker is not None and worker.isRunning():
-            worker.wait(2000)
-        super().closeEvent(event)
+    def done(self, result: int) -> None:  # every way to close the dialog comes here
+        if self._worker is not None:
+            self._worker.stop()
+            self._worker.wait(5000)
+        super().done(result)
+
+
+class YouTubeConnectDialog(TikTokConnectDialog):
+    """The optional YouTube login, for networks that YouTube asks for one."""
+
+    auth = youtube_auth
+    NAME = "YouTube"
+    WHY = (
+        "YouTube asks some networks to sign in before it plays anything. Connect only if your YouTube "
+        "imports fail with that message."
+        "<ul style='margin-left:0; -qt-list-indent:1'>"
+        "<li style='margin-bottom:6px'><b>Use a spare account.</b> YouTube can limit or close an account "
+        "that is used for downloads.</li>"
+        "<li style='margin-bottom:6px'>You sign in on Google's own page. Sound Cache <b>never sees your "
+        "password</b>. Only the YouTube session is saved, on this Mac.</li>"
+        "<li>Sound Cache uses the login only when YouTube asks for it.</li></ul>"
+    )
+    OPENING = "Sign in to YouTube in the new window. When you see a page with plain text, you are done: the window closes by itself in half a minute."
+    WITHOUT = "Sound Cache then fetches from YouTube without a login, where YouTube allows it."
+    FILE_KIND = "Cookies (*.txt)"
+    FILE_HINT = "Advanced: use a cookies.txt file"
 
 
 class PlayButtonDelegate(QStyledItemDelegate):
@@ -1211,7 +1256,7 @@ class SettingsDialog(QDialog):
         asr_layout.addLayout(retranscribe_row)
         layout.addWidget(asr_group)
 
-        account_group = QGroupBox("TIKTOK AND PRIVACY")
+        account_group = QGroupBox("ACCOUNTS AND PRIVACY")
         account_layout = QVBoxLayout(account_group)
         account_layout.setSpacing(6)
         tiktok_row = QHBoxLayout()
@@ -1224,6 +1269,15 @@ class SettingsDialog(QDialog):
         tiktok_row.addWidget(tiktok_note, 1)
         tiktok_row.addWidget(connect_tiktok)
         account_layout.addLayout(tiktok_row)
+        youtube_row = QHBoxLayout()
+        youtube_note = QLabel("YouTube needs a login only on some networks.")
+        youtube_note.setObjectName("muted")
+        youtube_note.setWordWrap(True)
+        connect_youtube = QPushButton("Connect YouTube…")
+        connect_youtube.clicked.connect(lambda: YouTubeConnectDialog(parent=self).exec())
+        youtube_row.addWidget(youtube_note, 1)
+        youtube_row.addWidget(connect_youtube)
+        account_layout.addLayout(youtube_row)
         account_layout.addSpacing(6)
         account_layout.addWidget(self.name_songs_checkbox)
         name_songs_note = QLabel("Off unless you turn it on. Shazam (Apple) gets a sound print of a few seconds, not the audio.")
@@ -4151,6 +4205,7 @@ class SoundVaultWindow(QMainWindow):
 
         vault_menu = bar.addMenu("&Vault")
         self._add_action(vault_menu, "Connect TikTok…", self.open_tiktok_connect)
+        self._add_action(vault_menu, "Connect YouTube…", self.open_youtube_connect)
         self._add_action(vault_menu, "Rebuild Index", lambda: self.rebuild_index(full=True))
         self._add_action(vault_menu, "Transcribe Pending Sounds", lambda: self._start_backlog_transcription(force=True))
         self.name_songs_action = self._add_action(vault_menu, "Name Songs with Shazam", self.toggle_name_songs)
@@ -5869,6 +5924,9 @@ class SoundVaultWindow(QMainWindow):
         TikTokConnectDialog(parent=self).exec()
         self.update_tiktok_status()
 
+    def open_youtube_connect(self) -> None:
+        YouTubeConnectDialog(parent=self).exec()
+
     def open_settings_dialog(self) -> None:
         dialog = SettingsDialog(settings=self.settings, parent=self)
         dialog.exec()
@@ -6228,6 +6286,23 @@ class SoundVaultWindow(QMainWindow):
                 box.exec()
                 if box.clickedButton() is connect:
                     self.open_tiktok_connect()
+                return
+            youtube_failures = [o for o in failures if youtube_auth.wants_login(getattr(o, "reason", "") or "")]
+            if youtube_failures:
+                again = youtube_auth.connection_status().connected
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Warning)
+                box.setWindowTitle("YouTube wants a login")
+                box.setText(
+                    f"{len(youtube_failures)} YouTube link(s) couldn't be saved. "
+                    + ("YouTube no longer accepts the saved login. Connect it again."
+                       if again else "YouTube asks your network to sign in first. Connect an account, then import again.")
+                )
+                connect = box.addButton("Connect YouTube…", QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is connect:
+                    self.open_youtube_connect()
                 return
             # Show every DISTINCT cause, not just the first failure's raw text. A batch
             # commonly fails for two unrelated reasons at once (e.g. yt-dlp's dead TikTok

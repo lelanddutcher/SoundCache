@@ -95,6 +95,25 @@ def _bundled_tools() -> dict[str, str]:
     return out
 
 
+def _youtube_support() -> dict[str, Any]:
+    """YouTube downloads need yt-dlp's puzzle scripts and a JavaScript program to run them."""
+    import yt_dlp
+    from yt_dlp.dependencies import yt_dlp_ejs
+
+    from sound_vault.ingest import youtube_auth
+    from sound_vault.ingest.download import JS_RUNTIMES
+
+    with yt_dlp.YoutubeDL({"quiet": True, "js_runtimes": JS_RUNTIMES}) as ydl:
+        found = {name: r.info.version for name, r in ydl._js_runtimes.items() if r is not None and r.info is not None and r.info.supported}
+    login = Path(youtube_auth.login_command()[1])
+    if getattr(sys, "frozen", False):
+        if "node" not in found or yt_dlp_ejs is None:
+            raise RuntimeError(f"YouTube puzzles can't be solved: runtimes {found}, scripts {yt_dlp_ejs}")
+        if not login.exists():
+            raise RuntimeError(f"YouTube login script missing at {login}")
+    return {"runtimes": found, "scripts": getattr(yt_dlp_ejs, "version", None)}
+
+
 def _analysis() -> dict[str, Any]:
     import numpy as np
 
@@ -197,6 +216,7 @@ def run_self_test() -> int:
     report: dict[str, Any] = {"version": __version__, "python": sys.version.split()[0]}
     _check(report, "imports", _imports)
     _check(report, "bundled_tools", _bundled_tools)
+    _check(report, "youtube", _youtube_support)
     _check(report, "analysis", _analysis)
     _check(report, "song_helper", _song_helper)
     _check(report, "window", _window)

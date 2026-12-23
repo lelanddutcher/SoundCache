@@ -34,7 +34,7 @@ class SongView(NamedTuple):
 
 def _links(title: str, artist: str, *, apple: str = "", spotify: str = "") -> tuple[tuple[str, str], ...]:
     name = urllib.parse.quote(f"{artist} {title}".strip(), safe="")
-    links = [("Apple Music", apple)] if apple.startswith("https://music.apple.com/") else []
+    links = [("Apple Music", apple if apple.startswith("https://music.apple.com/") else f"https://music.apple.com/search?term={name}")]
     links.append(("Spotify", spotify if spotify_track_id(spotify) else f"https://open.spotify.com/search/{name}"))
     links.append(("YouTube", youtube_search_url(title, artist)))
     links.append(("SoundCloud", f"https://soundcloud.com/search/sounds?q={name}"))

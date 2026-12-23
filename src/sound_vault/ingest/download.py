@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from sound_vault.diagnostics import write_event
 from sound_vault.ingest.source_info import from_ytdlp
 from sound_vault.vault.metadata_io import read_json_lenient
 from pathlib import Path
@@ -64,11 +65,33 @@ def _clean_info(info: dict | None) -> dict:
     }
 
 
+# YouTube hides its audio links behind a small JavaScript puzzle. yt-dlp looks only for Deno
+# unless told otherwise, and the app ships Node.
+JS_RUNTIMES: dict[str, dict] = {"deno": {}, "node": {}}
+
+
 def _real_extract(url: str, opts: dict) -> dict:
     import yt_dlp  # imported lazily so the package imports without the ingest extra
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with yt_dlp.YoutubeDL({"js_runtimes": JS_RUNTIMES, **opts}) as ydl:
         return ydl.extract_info(url, download=True)
+
+
+def _extract_with_login(extract: ExtractFn, url: str, opts: dict) -> dict:
+    """Try without a login, and with the saved YouTube session only when YouTube asks for it:
+    an account that downloads a lot can get limited."""
+    from sound_vault.ingest import youtube_auth
+
+    try:
+        return extract(url, opts)
+    except Exception as exc:  # noqa: BLE001 - raised again unless a login can help
+        if not (youtube_auth.wants_login(str(exc)) and youtube_auth.connection_status().connected):
+            raise
+    write_event("ingest.youtube_login_used")
+    try:
+        return extract(url, {**opts, "cookiefile": str(youtube_auth.state_path())})
+    finally:
+        youtube_auth.harden_state_file()  # yt-dlp writes the renewed cookies back
 
 
 def _has_decodable_audio(path: Path) -> bool | None:
@@ -124,7 +147,7 @@ class YtDlpDownloader:
             ],
         }
         try:
-            info = self._extract(url, opts) or {}
+            info = _extract_with_login(self._extract, url, opts) or {}
         except Exception as exc:  # noqa: BLE001 - surface any yt-dlp/network failure verbatim
             return DownloadResult(
                 ok=False, audio_path=None, info={}, method="yt-dlp", error=f"{type(exc).__name__}: {exc}"

@@ -41,7 +41,7 @@ def test_only_real_music_links_are_opened():
     for bad in ("http://open.spotify.com/track/0ll8uFnc0nANY35E0Lfxvg", "https://open.spotify.com.evil.com/track/x", "https://evil.com/track/x"):
         assert spotify(bad) == "https://open.spotify.com/search/Band%20Loud"
     evil = {**SONG, "match": "full", "apple_music_url": "https://evil.com/album"}
-    assert "Apple Music" not in dict(song_view(_record(shazam=evil), can_ask=True).links)
+    assert dict(song_view(_record(shazam=evil), can_ask=True).links)["Apple Music"] == "https://music.apple.com/search?term=Band%20Loud"
 
 
 def test_the_source_is_where_the_sound_can_be_used(window):

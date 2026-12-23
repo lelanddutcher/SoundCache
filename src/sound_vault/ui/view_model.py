@@ -1069,6 +1069,8 @@ class LibraryViewModel:
         answer = self.songid.read(
             Path(record.local_audio_path), print_to=self.print_path(music_id) if make_print else None, ask=name_song, now=now
         )
+        if answer.get("error"):
+            raise OSError(f"the audio can't be read: {answer['error']}")
         song = song_from_parts(answer.get("parts") or []) if name_song else None
         if song is None:
             return None

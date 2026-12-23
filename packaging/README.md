@@ -128,7 +128,7 @@ packaging/make_dmg.sh "dist/Sound Cache.app" 0.5.0
 ```
 
 The song helper has its own App ID, `com.soundcache.soundcache`, with the ShazamKit service
-turned on. Shazam answers only when the helper is signed by the team that owns that App ID.
+turned on. Apple refuses any other App ID (error `ShazamCore 102`), so a fork needs its own.
 Sound prints and the duplicates check work with any signature. For development, run
 `packaging/build_songid.sh` without an argument: the app finds the helper in `build/songid`.
 

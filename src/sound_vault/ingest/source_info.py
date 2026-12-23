@@ -245,8 +245,10 @@ def combine(base: dict, newer: dict) -> dict[str, Any]:
 def _ytdlp_info(url: str) -> dict:
     import yt_dlp
 
+    from sound_vault.ingest.download import JS_RUNTIMES
+
     # YouTube's bot check hides the audio but not the title, author and counts.
-    options = {"quiet": True, "no_warnings": True, "noplaylist": True, "ignore_no_formats_error": True}
+    options = {"quiet": True, "no_warnings": True, "noplaylist": True, "ignore_no_formats_error": True, "js_runtimes": JS_RUNTIMES}
     with yt_dlp.YoutubeDL(options) as ydl:
         return ydl.extract_info(url, download=False) or {}
 
