@@ -1,10 +1,11 @@
-"""Generate the README banner + relay-flow graphic in the Sound Cache brand style.
+"""Generate the relay-flow graphic in the Sound Cache brand style.
+
+The README banner has its own source: scripts/readme_banner.html.
 
 Pure PIL so it renders the exact bundled Unbounded/Quicksand fonts (loaded straight
 from the TTF, no system install) with no emoji-font dependency. Both fonts are
 variable, so we pin the weight axis to match the web wordmark (Unbounded 700).
 Outputs:
-  docs/images/banner.png       - squircle icon + "Sound Cache" wordmark + tagline
   docs/images/relay-flow.png   - phone -> relay -> vault, the sharing story
 """
 from __future__ import annotations
@@ -80,38 +81,6 @@ def soft_shadow(size, box, radius, color, blur=18, alpha=150):
     d = ImageDraw.Draw(layer)
     d.rounded_rectangle(box, radius=radius, fill=(*color, alpha))
     return layer.filter(ImageFilter.GaussianBlur(blur))
-
-
-def make_banner():
-    W, H = 1240, 340
-    img = gradient_bg(W, H).convert("RGBA")
-    d = ImageDraw.Draw(img)
-
-    icon_sz = 208
-    iy = (H - icon_sz) // 2
-    ix = 92
-    # soft glow behind the icon
-    img.alpha_composite(soft_shadow((W, H), [ix + 8, iy + 14, ix + icon_sz - 8, iy + icon_sz + 6],
-                                    54, LILAC, blur=26, alpha=90))
-    icon = Image.open(ICON).convert("RGBA").resize((icon_sz, icon_sz), Image.LANCZOS)
-    img.alpha_composite(icon, (ix, iy))
-
-    tx = ix + icon_sz + 52
-    # wordmark + tagline, vertically centered as a block next to the icon
-    word_font = unb(94, weight=700)  # match the web wordmark weight (was rendering thin at 400)
-    wbb = d.textbbox((tx, 0), "Sound Cache", font=word_font)
-    wh = wbb[3] - wbb[1]
-    tag_font = qs(38, weight=600)
-    tbb = d.textbbox((tx, 0), "hoard your favorite sounds.", font=tag_font)
-    th = tbb[3] - tbb[1]
-    gap = 20
-    block_h = wh + gap + th
-    top = (H - block_h) // 2 - wbb[1]
-    d.text((tx, top), "Sound Cache", font=word_font, fill=INK)
-    d.text((tx + 3, top + wh + gap - (tbb[1] - 0)), "hoard your favorite sounds.", font=tag_font, fill=MUTED)
-
-    img.convert("RGB").save(OUT / "banner.png")
-    print("wrote", OUT / "banner.png")
 
 
 def _phone(d, cx, cy):
@@ -229,5 +198,4 @@ def make_relay_flow():
     print("wrote", OUT / "relay-flow.png")
 
 
-make_banner()
 make_relay_flow()

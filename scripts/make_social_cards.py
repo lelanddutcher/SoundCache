@@ -50,7 +50,7 @@ def qs(size, weight=600):
 
 
 _ICON = Image.open(ICON).convert("RGBA") if ICON.exists() else None
-_SHOT_PATH = ROOT / "docs" / "images" / "app-screenshot.png"
+_SHOT_PATH = ROOT / "docs" / "images" / "app-library.png"
 _SHOT = Image.open(_SHOT_PATH).convert("RGBA") if _SHOT_PATH.exists() else None
 
 

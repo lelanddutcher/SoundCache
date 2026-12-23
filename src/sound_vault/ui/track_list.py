@@ -33,6 +33,7 @@ from PySide6.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -77,6 +78,13 @@ RECORD_ROLE = int(Qt.ItemDataRole.UserRole) + 40
 ROW_HEIGHT = {"comfortable": 76, "compact": 56}
 ART_SIZE = {"comfortable": 56, "compact": 40}
 NEW_WINDOW = timedelta(days=7)
+# One corner scale for the whole app. A surface (the track list, the detail pane, the
+# bottom bar) is the outer card; whatever sits inside it uses a smaller radius, so
+# nested corners run parallel instead of bulging against each other.
+SURFACE_RADIUS = 18
+SURFACE_INSET = 6    # gap between a surface's edge and the rows inside it
+ROW_RADIUS = SURFACE_RADIUS - SURFACE_INSET
+ART_RADIUS = 8       # every piece of artwork, at every size
 ACTIONS = ("bin", "drag", "link", "favorite", "more")  # heart + ⋮ stay together at the edge
 ACTION_TIPS = {
     "favorite": "Add to favorites",
@@ -540,7 +548,7 @@ class TrackRowDelegate(QStyledItemDelegate):
         # selected = raised fill + lilac ring, playing = pink bar on the left edge,
         # hover = a faint wash. Keyboard focus adds a cyan ring.
         bg = QPainterPath()
-        bg.addRoundedRect(QRectF(rect), 14, 14)
+        bg.addRoundedRect(QRectF(rect), ROW_RADIUS, ROW_RADIUS)
         widget = option.widget
         focus_ring = focused and widget is not None and widget.hasFocus()
         if selected:
@@ -558,7 +566,7 @@ class TrackRowDelegate(QStyledItemDelegate):
         if focus_ring:
             painter.setPen(QPen(CYAN, 2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), 13, 13)
+            painter.drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), ROW_RADIUS - 1, ROW_RADIUS - 1)
 
         dim = not playable
         if dim:
@@ -603,26 +611,23 @@ class TrackRowDelegate(QStyledItemDelegate):
         return f
 
     def _paint_art(self, painter: QPainter, r: QRect, record) -> None:
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(r), 10, 10)
         pixmap = self.artwork.get(record.artwork_path, r.width() * 2)
+        clip = paint_rounded_art(painter, QRectF(r), pixmap)
         painter.save()
-        painter.setClipPath(clip)
-        if pixmap is not None:
-            # Centre-crop to a square.
-            src = pixmap.rect()
-            side = min(src.width(), src.height())
-            painter.drawPixmap(r, pixmap, QRect((src.width() - side) // 2, (src.height() - side) // 2, side, side))
-        else:
-            painter.fillRect(r, tile_color(record.music_id))
+        if pixmap is None:
+            painter.fillPath(clip, tile_color(record.music_id))
             f = QFont(self.art_font)
             f.setPixelSize(max(10, round(r.width() / 3.2)))
             painter.setFont(f)
             painter.setPen(QColor(251, 237, 255, 215))
             painter.drawText(r, Qt.AlignmentFlag.AlignCenter, initials(record.title))
         painter.restore()
+        # A hairline keeps dark artwork from dissolving into the row.
+        edge = QPainterPath()
+        edge.addRoundedRect(QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5), ART_RADIUS - 0.5, ART_RADIUS - 0.5)
         painter.setPen(QPen(QColor(255, 255, 255, 30), 1))
-        painter.drawPath(clip)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(edge)
 
     def _paint_text(self, painter: QPainter, r: QRect, record, *, playing: bool = False) -> None:
         title = display_title(record)
@@ -785,7 +790,10 @@ class TrackListView(QListView):
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.viewport().setAutoFillBackground(False)
-        self.setViewportMargins(0, 0, 8, 0)  # selected rows clear the scrollbar
+        # The surface around the list has a 6 px inset on the left and none on the
+        # right, where the scrollbar lives; this gap matches it, so rows sit the same
+        # distance from both edges.
+        self.setViewportMargins(0, 0, SURFACE_INSET, 0)
         self.setAccessibleName("Sounds")
 
     def row_delegate(self) -> TrackRowDelegate:
@@ -1056,19 +1064,43 @@ class ElidedLabel(QLabel):
         self.setToolTip(self._full if elided != self._full else "")
 
 
-def _rounded(pixmap: QPixmap, side: int, radius: float) -> QPixmap:
+def paint_rounded_art(painter: QPainter, rect: QRectF, pixmap: QPixmap | None, radius: float = ART_RADIUS) -> QPainterPath:
+    """Fill ``rect`` with ``pixmap`` centre-cropped to cover it, with rounded corners.
+
+    The image is painted as a brush through an anti-aliased path. A clip path would
+    be cheaper to write but Qt never anti-aliases clipping, so every corner came out
+    stair-stepped. Returns the path so the caller can stroke or fill the same shape."""
+    rect = QRectF(rect)
+    path = QPainterPath()
+    path.addRoundedRect(rect, radius, radius)
+    if pixmap is None or pixmap.isNull():
+        return path
+    texture = QPixmap(pixmap)
+    texture.setDevicePixelRatio(1.0)  # the transform below works in source pixels
+    side = min(texture.width(), texture.height())
+    scale = rect.width() / side
+    transform = QTransform()
+    transform.translate(rect.left() - (texture.width() - side) / 2 * scale, rect.top() - (texture.height() - side) / 2 * scale)
+    transform.scale(scale, scale)
+    brush = QBrush(texture)
+    brush.setTransform(transform)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.fillPath(path, brush)
+    painter.restore()
+    return path
+
+
+def _rounded(pixmap: QPixmap, side: int, radius: float = ART_RADIUS) -> QPixmap:
     """``pixmap`` scaled to a ``side`` square with rounded corners (a QLabel's
     border-radius does not clip its pixmap)."""
     scale = 2
     out = QPixmap(side * scale, side * scale)
     out.fill(Qt.GlobalColor.transparent)
     painter = QPainter(out)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    clip = QPainterPath()
-    clip.addRoundedRect(QRectF(out.rect()), radius * scale, radius * scale)
-    painter.setClipPath(clip)
-    painter.drawPixmap(out.rect(), pixmap)
+    paint_rounded_art(painter, QRectF(out.rect()), pixmap, radius * scale)
     painter.end()
     out.setDevicePixelRatio(scale)
     return out
@@ -1098,7 +1130,9 @@ class NowPlayingBar(QFrame):
         self._record = None
         layout = QHBoxLayout(self)
         # Explicit gaps group the bar into three zones: track, transport, timeline.
-        layout.setContentsMargins(16, 10, 8, 10)
+        # The bar is a surface too: a 10 px inset makes the artwork's corners run
+        # parallel to the bar's (18 = 8 + 10).
+        layout.setContentsMargins(SURFACE_RADIUS - ART_RADIUS, 10, SURFACE_RADIUS - ART_RADIUS, 10)
         layout.setSpacing(0)
         self.art = QLabel()
         self.art.setFixedSize(44, 44)
@@ -1180,7 +1214,7 @@ class NowPlayingBar(QFrame):
         painter = QPainter(pixmap)
         draw_icon(painter, "note", pixmap.rect(), MUTED, size=40)
         painter.end()
-        self.art.setPixmap(_rounded(pixmap, 44, 8))
+        self.art.setPixmap(_rounded(pixmap, 44))
         self.wave.set_peaks(None, playable=False)
         self.wave.set_progress(0.0)
         self.elapsed.setText("0:00")
@@ -1215,7 +1249,7 @@ class NowPlayingBar(QFrame):
             painter.end()
         side = min(pixmap.width(), pixmap.height())
         square = pixmap.copy((pixmap.width() - side) // 2, (pixmap.height() - side) // 2, side, side)
-        self.art.setPixmap(_rounded(square, 44, 8))
+        self.art.setPixmap(_rounded(square, 44))
         self.wave.set_peaks(peaks, playable=playable)
         self.total.setText(format_duration(record.duration_seconds))
 

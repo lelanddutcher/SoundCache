@@ -7,10 +7,10 @@ Sound Cache ships is listed here with the version it is pinned to and why.
 
 | Component | Pinned to | Where | Why this version |
 |-----------|-----------|-------|------------------|
-| Chromium (TikTok capture + login) | Chrome for Testing **157.0.8103.38** | `packaging/chrome-for-testing.json` (sha256) | Playwright 1.64.1's own build (156.0.8078.4) misses the late-October fixes (CVE-2026-118306, -118331, -118344, -118348; fixed in 156.0.8078.73+). We were on Playwright 1.60's Chromium 148. |
+| Chromium (TikTok capture + login) | Chrome for Testing **159.0.8154.112** | `packaging/chrome-for-testing.json` (sha256) | Current stable. Playwright 1.65.2's own build (159.0.8154.6) is an earlier 159 patch. |
 | Chromium sandbox | **on** (macOS) | `scripts/launch_chromium.cjs` | Playwright launches `--no-sandbox` by default. Capture loads pages from the open web. |
-| Playwright (JS driver) | **1.64.1** | `package.json` (exact) | Latest; supports driving current stable Chrome. |
-| Node.js (runs the capture scripts) | **24.22.2** (LTS) | `packaging/vendor.json` (sha256) | October 20–21 security release: 10 CVEs incl. CVE-2026-111497 (Brotli decoder RCE, on CISA KEV). Patched floors: 22.23.4 / 24.22.1 / 26.12.1. |
+| Playwright (JS driver) | **1.65.2** | `package.json` (exact) | Newest release built for Chrome 159. 1.66 expects Chromium 160+, which is ahead of Chrome stable. |
+| Node.js (runs the capture scripts) | **24.24.0** (LTS) | `packaging/vendor.json` (sha256) | October 20–21 security release: 10 CVEs incl. CVE-2026-111497 (Brotli decoder RCE, on CISA KEV). Patched floors: 22.23.4 / 24.22.1 / 26.12.1. |
 | FFmpeg + ffprobe (decodes every saved sound) | **9.0.2** | `packaging/vendor.json` (sha256) | The previous source, `ffmpeg-static`, ships FFmpeg 6.1.1 (2023). 9.0.2 is upstream's newest release. |
 | yt-dlp | ≥ **2026.10.26** | `pyproject.toml` | Runs on every shared link. |
 | PySide6 / Qt | ≥ **6.12** | `pyproject.toml` | Current Qt with its security fixes. |
@@ -34,7 +34,7 @@ dependency (OG-card rendering) was bumped to clear a vulnerable `zod`.
 
 ## Residual risks and notes
 
-- **Chrome support range:** Chrome for Testing 157 is one major ahead of Playwright 1.64.1's Chromium (156). Playwright supports current stable Chrome, and the CI launch check exercises it. The add_browser guard allows up to two majors ahead. When Playwright ships a Chromium 157+ build, bump Playwright.
+- **Chrome support range:** Chrome for Testing 159 has the same major as Playwright 1.65.2's Chromium. Playwright supports current stable Chrome, and the CI launch check exercises it. The add_browser guard allows up to two majors ahead. It refuses a Chrome older than Playwright's, so pick the Playwright release that matches Chrome stable.
 - **Sandbox fallback:** if a Mac can't start a sandboxed Chromium, the capture scripts log `[launch] sandboxed Chromium failed…` and retry without the sandbox, so capture doesn't break. Watch for that line in the logs during the founder test.
 - **Supply chain:** npm packages are installed with `npm ci` from the lockfile (exact versions). No package in our lockfiles matches the 2026 compromised-package lists (Axios 1.14.1/0.30.4, the ChainDrop/keyv wave, the Red Hat packages) at the time of this audit.
 - **GPL:** the FFmpeg builds are GPL; the release must carry the license and a pointer to the source (see `packaging/README.md`).

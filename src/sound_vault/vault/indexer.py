@@ -425,12 +425,18 @@ def _audio_from_data(
             else:
                 candidate = _rebased_path_no_validate(raw, folder)
                 if candidate is not None:
+                    # A file renamed after packaging leaves a stale name in the metadata.
+                    # Prefer the audio really in the folder; keep the name if there is none
+                    # (the vault may just be offline).
+                    if folder and scan_folder and not candidate.is_file():
+                        return _folder_audio(folder) or candidate
                     return candidate
-    if folder and scan_folder:
-        matches = sorted(folder.glob("*.m4a"))
-        if matches:
-            return matches[0]
-    return None
+    return _folder_audio(folder) if folder and scan_folder else None
+
+
+def _folder_audio(folder: Path) -> Path | None:
+    # Skip macOS "._name.m4a" shadows: on network volumes they sit beside the real file.
+    return next((p for p in sorted(folder.glob("*.m4a")) if not p.name.startswith("._")), None)
 
 
 def _coerce_sidecar_mode(*, load_sidecars: bool, sidecar_mode: SidecarMode | None = None) -> SidecarMode:

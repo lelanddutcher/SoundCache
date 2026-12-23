@@ -102,8 +102,11 @@ from sound_vault.settings import (
 )
 from sound_vault.telemetry.reporter import SaveEventReporter
 from sound_vault.ui.track_list import (
+    ART_RADIUS,
     CYAN,
     MUTED,
+    SURFACE_INSET,
+    SURFACE_RADIUS,
     RECORD_ROLE,
     ElidedLabel,
     FlowLayout,
@@ -113,6 +116,7 @@ from sound_vault.ui.track_list import (
     TrackRowDelegate,
     WaveformBar,
     accessible_row_text,
+    paint_rounded_art,
     user_tags,
 )
 from sound_vault.ui.table_items import _QUEUE_LABELS, _SOURCE_LABELS, _friendly_time, _SortableItem
@@ -1204,7 +1208,7 @@ class SettingsDialog(QDialog):
         account_layout.addLayout(tiktok_row)
         account_layout.addSpacing(6)
         account_layout.addWidget(self.telemetry_checkbox)
-        telemetry_note = QLabel("Sends the sound ID, platform and title. No account information.")
+        telemetry_note = QLabel("Off unless you turn it on. Sends the sound ID, platform, title and artist. No account information.")
         telemetry_note.setObjectName("muted")
         telemetry_note.setContentsMargins(26, 0, 0, 0)  # under the checkbox label, not its box
         account_layout.addWidget(telemetry_note)
@@ -1619,6 +1623,10 @@ class _TranscriptionQueueWorker(QThread):
     current item). Net effect: a quit returns well within closeEvent's wait budget —
     no QThread left running at teardown."""
 
+    # Unload the speech model (~4 GB for Qwen3-ASR) after this long with nothing to do.
+    # Longer than the gap between throttled downloads, so an import doesn't reload it.
+    IDLE_RELEASE_SECONDS = 300.0
+
     transcribed = Signal(str)  # music_id that gained a transcript
     progress = Signal(int, int)  # done, enqueued
 
@@ -1652,12 +1660,20 @@ class _TranscriptionQueueWorker(QThread):
         transcriber = None
         built = False
         ok_count = 0
+        last_active = time.monotonic()
         write_event("gui.queue_worker_started")
         try:
             while not self.isInterruptionRequested():
                 try:
                     item = self._queue.get(timeout=0.4)
                 except queue.Empty:
+                    if built and time.monotonic() - last_active >= self.IDLE_RELEASE_SECONDS:
+                        from sound_vault.workers.transcription import release_asr_memory
+
+                        transcriber = None
+                        built = False
+                        release_asr_memory()
+                        write_event("gui.queue_worker_model_released")
                     continue
                 if item is None or self.isInterruptionRequested():
                     break
@@ -1690,6 +1706,7 @@ class _TranscriptionQueueWorker(QThread):
                 if done == 1 or done % 25 == 0:
                     write_event("gui.queue_transcribe_progress", done=str(done), enqueued=str(enqueued), transcribed=str(ok_count))
                 self.progress.emit(done, enqueued)
+                last_active = time.monotonic()
         except Exception as exc:  # noqa: BLE001 - a dying run() must surface, not vanish
             write_event("gui.queue_transcribe_worker_fatal", **exception_fields(exc))
 
@@ -2227,6 +2244,8 @@ class SoundVaultWindow(QMainWindow):
             parent=self,
         )
         self._poll_worker.pollFinished.connect(self._on_auto_poll_finished)
+        # Parented to the window, so without this every 60 s poll would leave a dead thread behind.
+        self._poll_worker.finished.connect(self._poll_worker.deleteLater)
         self._poll_worker.start()
 
     def _on_auto_poll_finished(self, items, error) -> None:
@@ -2365,7 +2384,7 @@ class SoundVaultWindow(QMainWindow):
         main = QWidget()
         main.setObjectName("mainDeck")
         main_layout = QVBoxLayout(main)
-        main_layout.setContentsMargins(24, 22, 18, 22)
+        main_layout.setContentsMargins(20, 20, 20, 20)
         main_layout.setSpacing(12)
         top = QHBoxLayout()
         title_box = QVBoxLayout()
@@ -2394,6 +2413,7 @@ class SoundVaultWindow(QMainWindow):
         main_layout.addLayout(top)
 
         self.stack = QStackedWidget()
+        self.stack.setObjectName("pageStack")
         self.library_view = self._build_library_view()
         self.inbox_view = self._build_inbox_view()
         self.review_view = self._build_review_view()
@@ -2404,6 +2424,10 @@ class SoundVaultWindow(QMainWindow):
         self.stack.addWidget(self.review_view)
         self.stack.addWidget(self.dedupe_view)
         self.stack.addWidget(self.worker_view)
+        for page in (self.library_view, self.inbox_view, self.review_view, self.dedupe_view, self.worker_view):
+            # Pages are transparent: the deck shows behind the header controls, and
+            # each page's list or table sits on its own rounded surface.
+            page.setObjectName("page")
         main_layout.addWidget(self.stack, 1)
         main_layout.addWidget(self._build_now_playing_bar())
         shell.addWidget(main, 1)
@@ -2825,7 +2849,10 @@ class SoundVaultWindow(QMainWindow):
         self.library_stack = QStackedWidget()
         self.library_stack.addWidget(self.track_list)
         self.library_stack.addWidget(self.table)
-        layout.addWidget(self.library_stack, 1)
+        self.library_stack.setObjectName("surfaceStack")
+        # No right inset: the track list's scrollbar lives there, and the list keeps a
+        # matching gap before it, so rows sit the same distance from both edges.
+        layout.addWidget(self._surface(self.library_stack, (SURFACE_INSET, SURFACE_INSET, 0, SURFACE_INSET)), 1)
         self.set_library_view_mode(self.settings.library_view_mode(), persist=False)
         return view
 
@@ -2925,7 +2952,7 @@ class SoundVaultWindow(QMainWindow):
         self.inbox_empty.setObjectName("emptyState")
         self.inbox_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.inbox_empty.setVisible(False)
-        layout.addWidget(self.inbox_table, 1)
+        layout.addWidget(self._surface(self.inbox_table), 1)
         return view
 
     def _build_review_view(self) -> QWidget:
@@ -2947,7 +2974,7 @@ class SoundVaultWindow(QMainWindow):
         self.review_table.horizontalHeaderItem(1).setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.review_table.itemDoubleClicked.connect(self.apply_review_queue_filter)
         self._prepare_table(self.review_table, stretch_column=2)
-        layout.addWidget(self.review_table, 1)
+        layout.addWidget(self._surface(self.review_table), 1)
         return view
 
     def _build_dedupe_view(self) -> QWidget:
@@ -2987,8 +3014,8 @@ class SoundVaultWindow(QMainWindow):
         self.dedupe_candidates_table.setHorizontalHeaderLabels(["play", "music id", "title", "artist", "audio/folder"])
         self.dedupe_candidates_table.itemSelectionChanged.connect(self.update_preview_from_dedupe_selection)
         self._prepare_table(self.dedupe_candidates_table, stretch_column=2)
-        tables.addWidget(self.dedupe_groups_table, 1)
-        tables.addWidget(self.dedupe_candidates_table, 2)
+        tables.addWidget(self._surface(self.dedupe_groups_table), 1)
+        tables.addWidget(self._surface(self.dedupe_candidates_table), 2)
         layout.addLayout(tables, 1)
         return view
 
@@ -3029,7 +3056,7 @@ class SoundVaultWindow(QMainWindow):
         self.worker_status_table = QTableWidget(0, 2)
         self.worker_status_table.setHorizontalHeaderLabels(["metric", "value"])
         self._prepare_table(self.worker_status_table, stretch_column=1)
-        layout.addWidget(self.worker_status_table, 1)
+        layout.addWidget(self._surface(self.worker_status_table), 1)
         return view
 
     def _build_preview_panel(self) -> QFrame:
@@ -3040,8 +3067,8 @@ class SoundVaultWindow(QMainWindow):
         preview.setMinimumWidth(262)
         preview.setMaximumWidth(340)
         preview_layout = QVBoxLayout(preview)
-        # 262 - 16 - 14 - scrollbar (~10) - 6 inner margin leaves 216 for the 210 px artwork.
-        preview_layout.setContentsMargins(16, 22, 14, 22)
+        # Same top and bottom as the deck, so the card lines up with the page surface.
+        preview_layout.setContentsMargins(12, 20, 12, 20)
         preview_layout.setSpacing(10)
         self.artwork_label = QLabel("no artwork")
         self.artwork_label.setObjectName("artwork")
@@ -3057,7 +3084,13 @@ class SoundVaultWindow(QMainWindow):
         scroll_body = QWidget()
         scroll_body.setObjectName("inspectorBody")
         scroll_layout = QVBoxLayout(scroll_body)
-        scroll_layout.setContentsMargins(0, 0, 6, 0)  # clear of the scrollbar
+        # The card's padding is its corner radius minus the artwork's, so the artwork
+        # corners run parallel to the card's and the mat is even on all four sides.
+        # _sync_inspector_padding trims the right side while the scrollbar shows.
+        # Top and bottom padding sit outside the scroll area (see the surface below), so
+        # scrolled content is cut along a straight line instead of under the corners.
+        scroll_layout.setContentsMargins(self.INSPECTOR_PAD, 0, self.INSPECTOR_PAD, 0)
+        scroll.viewport().setAutoFillBackground(False)
         scroll_layout.setSpacing(10)
         self.preview_title = QLabel("Select a sound")
         self.preview_title.setObjectName("previewTitle")
@@ -3200,10 +3233,13 @@ class SoundVaultWindow(QMainWindow):
         ):
             hidden.setVisible(False)
         scroll.setWidget(scroll_body)
-        preview_layout.addWidget(scroll, 1)
+        # 1 px clears the card's border at the sides; top and bottom carry the mat.
+        pad = self.INSPECTOR_PAD
+        preview_layout.addWidget(self._surface(scroll, (1, pad, 1, pad)), 1)
         # The artwork square tracks the column width so its right edge lines up with
         # the stats, waveform and buttons below it.
         self._preview_body = scroll_body
+        self._preview_scroll = scroll
         scroll.viewport().installEventFilter(self)
         return preview
 
@@ -3595,6 +3631,18 @@ class SoundVaultWindow(QMainWindow):
         if audio is not None and Path(audio).exists():
             return Path(audio)
         return None
+
+    @staticmethod
+    def _surface(child: QWidget, margins: tuple[int, int, int, int] | None = None) -> QFrame:
+        """Put ``child`` on a rounded dark surface: the one card shape every page uses,
+        inset evenly on all four sides unless ``margins`` says otherwise."""
+        frame = QFrame()
+        frame.setObjectName("surface")
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(*(margins or (SURFACE_INSET,) * 4))
+        layout.setSpacing(0)
+        layout.addWidget(child)
+        return frame
 
     def _prepare_table(self, table: QTableWidget, *, stretch_column: int) -> None:
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -4482,8 +4530,6 @@ class SoundVaultWindow(QMainWindow):
         if hasattr(self, "transcript_text"):
             self.transcript_text.clear()
             self.transcript_text.setPlaceholderText(self._DEFAULT_TRANSCRIPT_PLACEHOLDER)
-        self.artwork_label.setPixmap(QPixmap())
-        self.artwork_label.setText("no artwork")
         self.evidence_list.setText("No local screenshots yet.")
         self.video_table.setRowCount(0)
         self.open_video.setEnabled(False)
@@ -4709,7 +4755,7 @@ class SoundVaultWindow(QMainWindow):
         painter = QPainter(out)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         tile = QPainterPath()
-        tile.addRoundedRect(QRectF(0, 0, size.width(), size.height()), 16, 16)
+        tile.addRoundedRect(QRectF(0, 0, size.width(), size.height()), ART_RADIUS, ART_RADIUS)
         painter.fillPath(tile, RAISED)
         draw_icon(painter, "note", QRectF(0, 0, size.width(), size.height()), MUTED, size=56)
         painter.end()
@@ -4730,20 +4776,17 @@ class SoundVaultWindow(QMainWindow):
         out.fill(Qt.GlobalColor.transparent)
         painter = QPainter(out)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0, 0, size.width(), size.height()), 16, 16)
-        painter.setClipPath(clip)
+        box = QRectF(0, 0, size.width(), size.height())
         if not source.isNull():
+            # Decode once at device resolution; the anti-aliased path does the rounding.
             scaled = source.scaled(
                 out.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation
             )
-            x = (scaled.width() - out.width()) // 2
-            y = (scaled.height() - out.height()) // 2
-            scaled.setDevicePixelRatio(ratio)
-            painter.drawPixmap(0, 0, scaled, x, y, out.width(), out.height())
+            paint_rounded_art(painter, box, scaled)
         else:
-            painter.fillRect(QRectF(0, 0, size.width(), size.height()), tile_color(record.music_id))
+            tile = QPainterPath()
+            tile.addRoundedRect(box, ART_RADIUS, ART_RADIUS)
+            painter.fillPath(tile, tile_color(record.music_id))
             font = QFont("Unbounded")
             font.setPixelSize(64)
             font.setWeight(QFont.Weight.Bold)
@@ -5197,14 +5240,31 @@ class SoundVaultWindow(QMainWindow):
             self._detail_pane_user_hidden = panel.isVisible()
             panel.setVisible(not panel.isVisible())
 
+    INSPECTOR_PAD = SURFACE_RADIUS - ART_RADIUS
+
+    def _sync_inspector_padding(self) -> int:
+        """Keep the mat even while the scrollbar comes and goes. The scrollbar sits in
+        the card's right padding, so the visible gap stays INSPECTOR_PAD either way.
+        Returns the body's right margin."""
+        layout = self._preview_body.layout()
+        bar = self._preview_scroll.verticalScrollBar()
+        right = max(0, self.INSPECTOR_PAD - bar.width()) if bar.isVisible() else self.INSPECTOR_PAD
+        margins = layout.contentsMargins()
+        if margins.right() != right:
+            layout.setContentsMargins(margins.left(), margins.top(), right, margins.bottom())
+        return right
+
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt override
         body = getattr(self, "_preview_body", None)
         if event.type() == QEvent.Type.Resize and body is not None and obj is body.parentWidget():
-            side = max(160, min(320, event.size().width() - 6))
+            right = self._sync_inspector_padding()
+            side = max(160, event.size().width() - self.INSPECTOR_PAD - right)
             if self.artwork_label.width() != side:
                 self.artwork_label.setFixedSize(side, side)
                 if self.current_preview_record is not None:
                     self._populate_artwork(self.current_preview_record)
+                else:
+                    self._paint_empty_artwork()
         return super().eventFilter(obj, event)
 
     def _favorite_current_track(self) -> None:
@@ -5796,6 +5856,7 @@ class SoundVaultWindow(QMainWindow):
             parent=self,
         )
         self._import_worker.importFinished.connect(self._on_import_finished)
+        self._import_worker.finished.connect(self._import_worker.deleteLater)
         # Pipeline: queue each downloaded sound for transcription the moment it lands,
         # so ASR runs concurrently with the (throttled) download loop.
         self._import_worker.itemIngested.connect(self._on_item_ingested)
@@ -5915,6 +5976,7 @@ class SoundVaultWindow(QMainWindow):
         self._transcribe_worker = _TranscriptionWorker(self.vm, targets, parent=self)
         self._transcribe_worker.progress.connect(self._on_transcription_progress)
         self._transcribe_worker.finished_ok.connect(self._on_transcription_finished)
+        self._transcribe_worker.finished.connect(self._transcribe_worker.deleteLater)
         self._transcribe_worker.start()
 
     def _on_transcription_progress(self, done: int, total: int) -> None:
@@ -6018,8 +6080,16 @@ class SoundVaultWindow(QMainWindow):
         worker = _AnalysisWorker(self.vm, targets, parent=self)
         worker.analyzed.connect(self._on_sound_analyzed)
         worker.progress.connect(self._on_analysis_progress)
+        worker.finished.connect(self._on_analysis_finished)  # drops our reference first
+        worker.finished.connect(worker.deleteLater)
         self._analysis_worker = worker
         worker.start()
+
+    def _on_analysis_finished(self) -> None:
+        # A new worker may have started before this queued signal arrived; keep that one.
+        worker = self._analysis_worker
+        if worker is not None and worker.isFinished():
+            self._analysis_worker = None
 
     def _on_sound_analyzed(self, music_id: str) -> None:
         """A re-analysis rewrites waveform.json at the same path, so drop the cached
@@ -7283,7 +7353,7 @@ QToolButton#linkButton {
 QToolButton#linkButton:hover { text-decoration: underline; }
 QWidget#previewWaveform { background: transparent; }
 QFrame#nowPlayingBar {
-    background: #150a33; border-top: 1px solid rgba(255, 255, 255, 0.12); border-radius: 0;
+    background: #150a33; border: 1px solid #2a1758; border-top-color: #3a2470; border-radius: 18px;
 }
 QLabel#nowPlayingTrack { font-size: 14px; font-weight: 700; color: #fbedff; background: transparent; }
 QLabel#nowPlayingArtist, QLabel#nowPlayingTime { font-size: 12px; color: #c5b3e6; background: transparent; }
@@ -7292,13 +7362,44 @@ QWidget#nowPlayingText { background: transparent; }
 QWidget#statsCards { background: transparent; }
 QWidget#previewStats { background: transparent; }
 QToolButton#inboxTab {
-    min-height: 32px; padding: 0 14px; border-radius: 16px; border: none;
+    min-height: 32px; padding: 0 14px; border-radius: 10px; border: none;
     color: #c5b3e6; background: transparent; font-weight: 600;
 }
 QToolButton#inboxTab:checked { background: #1d1042; color: #fbedff; }
 QToolButton#inboxTab:hover { color: #fbedff; }
 QLabel#previewStatValue { font-size: 14px; font-weight: 700; color: #fbedff; background: transparent; }
 QLabel#previewStatLabel { font-size: 10px; color: #a993d6; letter-spacing: 1px; background: transparent; }
+
+/* ---- Surfaces: one card shape for every page ----
+   Radii nest: surface 18, a row inside it 12 (18 minus the 6 px inset), artwork 8,
+   controls 10. Pages are transparent so the header sits on the deck, and the dark
+   layer under lists and the detail pane is a deliberate rounded card. */
+QWidget#page, QStackedWidget#pageStack, QStackedWidget#surfaceStack { background: transparent; }
+QFrame#surface {
+    background: #0a0518;
+    border: 1px solid #2a1758;
+    border-radius: 18px;
+}
+/* Qt parents every scrollbar in a hidden container widget; left to the QWidget rule
+   above it paints a square dark strip over a surface's rounded right-hand corners. */
+QWidget#qt_scrollarea_vcontainer, QWidget#qt_scrollarea_hcontainer { background: transparent; }
+QScrollArea#inspectorScroll, QScrollArea#inspectorScroll > QWidget#qt_scrollarea_viewport {
+    background: transparent; border: none;
+}
+QFrame#surface QTableView, QFrame#surface QTableWidget { border: none; background: transparent; }
+QFrame#surface QHeaderView { background: transparent; border: none; }
+QFrame#surface QHeaderView::section:first { border-top-left-radius: 12px; }
+QFrame#surface QHeaderView::section:last { border-top-right-radius: 12px; }
+QFrame#surface QHeaderView::section:only-one { border-top-left-radius: 12px; border-top-right-radius: 12px; }
+/* Scrollbars inside a surface: no track, and inset from the rounded corners. */
+QFrame#surface QScrollBar:vertical { background: transparent; width: 12px; margin: 14px 0; }
+QFrame#surface QScrollBar::handle:vertical { margin: 0 3px; border-radius: 3px; }
+/* The detail card's scrollbar is exactly as wide as its padding, so the mat stays even. */
+QScrollArea#inspectorScroll QScrollBar:vertical { width: 10px; margin: 0; }
+QScrollArea#inspectorScroll QScrollBar::handle:vertical { margin: 0 3px 0 3px; border-radius: 2px; }
+QFrame#surface QScrollBar:horizontal { background: transparent; height: 12px; margin: 0 14px; }
+QFrame#surface QScrollBar::handle:horizontal { margin: 3px 0; border-radius: 3px; }
+QFrame#surface QAbstractScrollArea::corner { background: transparent; }
 """
 
 
@@ -7377,6 +7478,9 @@ def app_icon() -> QIcon:
 def run_desktop(vault_root: Path | None = None, pending_urls: list[str] | None = None) -> int:
     pending_urls = [u for u in (pending_urls or []) if u]
     app = QApplication.instance() or QApplication(sys.argv)
+    # Before any worker starts: transcription and waveforms run ffmpeg straight after launch,
+    # and a Finder/login launch has a bare PATH without the bundled tools.
+    ensure_media_tools_on_path()
     _load_brand_fonts()
     app.setApplicationName("Sound Cache")
     app.setApplicationDisplayName("Sound Cache")

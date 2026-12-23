@@ -198,3 +198,12 @@ def test_load_peaks_prefers_levels_and_reads_old_files(tmp_path):
     old.write_text(json.dumps({"version": 1, "peaks": [0.9, 1.0]}))
     assert load_peaks(new) == [0.2, 1.0]
     assert load_peaks(old) == [0.9, 1.0]
+
+
+def test_a_short_clip_with_no_repeating_beat_has_no_bpm_instead_of_crashing(monkeypatch):
+    """Every comb score can be negative; the near-tie filter then matched nothing."""
+    import sound_vault.vault.analysis as analysis
+
+    monkeypatch.setattr(analysis.np, "interp", lambda x, xp, fp: -0.1 * np.ones(len(x)))
+    noise = np.random.default_rng(1).normal(0, 0.1, analysis.DECODE_RATE * 6).astype(np.float32)
+    assert estimate_bpm(noise) == (None, 0.0)
