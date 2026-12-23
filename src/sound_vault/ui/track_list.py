@@ -52,8 +52,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sound_vault.vault.analysis import load_peaks
 from sound_vault.vault.indexer import display_title, has_speech
+from sound_vault.vault.waveform_io import load_peaks
 
 # ---------------------------------------------------------------- tokens (board 2)
 NIGHT = QColor("#0a0518")

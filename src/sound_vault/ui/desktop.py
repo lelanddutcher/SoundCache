@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Callable
 
 from collections import deque
+from operator import attrgetter
 from pathlib import Path
 import getpass
 import json
@@ -10,7 +11,9 @@ import os
 import platform
 import queue
 import random
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -2405,7 +2408,7 @@ class SoundVaultWindow(QMainWindow):
         choose = QPushButton("Choose vault")
         choose.clicked.connect(self.choose_vault)
         self.rebuild_button = QPushButton("Rebuild index")  # maintenance: not the loudest control
-        self.rebuild_button.clicked.connect(self.rebuild_index)
+        self.rebuild_button.clicked.connect(lambda: self.rebuild_index(full=True))
         for button in (choose, self.rebuild_button):
             button.setFixedHeight(32)
         top.addWidget(choose)
@@ -2441,7 +2444,7 @@ class SoundVaultWindow(QMainWindow):
         ).replace("__SIDEBAR_BG__", (_assets / "sidebar-bg.png").as_posix()).replace(
             "__CHEVRON__", (_assets / "chevron-down@2x.png").as_posix()
         ).replace("__CHECK__", (_assets / "check@2x.png").as_posix())
-        self.setStyleSheet(styled)
+        self.setStyleSheet(_with_installed_fonts(styled))
         self.show_view("library")
 
     def toggle_library_section(self) -> None:
@@ -3982,11 +3985,11 @@ class SoundVaultWindow(QMainWindow):
         ):
             self._add_action(filter_menu, label, lambda v=value: self.apply_library_filter(v))
         view_menu.addSeparator()
-        self._add_action(view_menu, "Rebuild Index", self.rebuild_index, "Ctrl+R")
+        self._add_action(view_menu, "Rebuild Index", lambda: self.rebuild_index(full=True), "Ctrl+R")
 
         vault_menu = bar.addMenu("&Vault")
         self._add_action(vault_menu, "Connect TikTok…", self.open_tiktok_connect)
-        self._add_action(vault_menu, "Rebuild Index", self.rebuild_index)
+        self._add_action(vault_menu, "Rebuild Index", lambda: self.rebuild_index(full=True))
         self._add_action(vault_menu, "Transcribe Pending Sounds", lambda: self._start_backlog_transcription(force=True))
         self._add_action(vault_menu, "Vault Info…", self.show_vault_info)
         vault_menu.addSeparator()
@@ -4207,7 +4210,20 @@ class SoundVaultWindow(QMainWindow):
         except OSError:
             return False
 
-    def rebuild_index(self) -> None:
+    def _show_last_index(self) -> None:
+        """At launch, show the index from last time at once; the scan then brings it up to date."""
+        try:
+            if self.current_rows or not self.vm.db.stats().total_sounds:
+                return
+            self.stats_label.setText(self.vm.stats_text())
+            self.refresh_table()
+            self._update_sidebar_counts()
+        except sqlite3.Error as exc:  # the scan replaces an unreadable index
+            write_event("gui.last_index_unreadable", **exception_fields(exc))
+
+    def rebuild_index(self, *, full: bool = False) -> None:
+        """Bring the index up to date in the background. ``full`` (the Rebuild index
+        command) reads every folder, also those that look unchanged."""
         if self._index_future is not None and not self._index_future.done():
             self.statusBar().showMessage("Index rebuild already running", 2500)
             return
@@ -4234,10 +4250,11 @@ class SoundVaultWindow(QMainWindow):
             vault_root=str(self.vault_root),
             index_path=str(index_path_for_vault(self.vault_root)),
         )
+        self._show_last_index()
         self.worker_label.setText("Worker\nindexing…")
         self._set_index_status("INDEXING", state="running")
         self.rebuild_button.setEnabled(False)
-        self._index_future = self.vm.rebuild_index_async()
+        self._index_future = self.vm.rebuild_index_async(full=full)
         self._index_timer.start()
 
     def _finish_async_index(self) -> None:
@@ -4291,6 +4308,7 @@ class SoundVaultWindow(QMainWindow):
             media_filter=str(media_filter or "all"),
             status_filter=str(status_filter or "all"),
             usage_filter=str(usage_filter or "all"),
+            ordered=False,  # _sort_library_rows sets the order
         )
         self.current_rows = self._apply_library_collection_filter(self.current_rows)
         self.current_rows = self._apply_track_filters(self.current_rows)
@@ -4310,7 +4328,7 @@ class SoundVaultWindow(QMainWindow):
         # Model reset — O(1) per cell on demand instead of building 11×N
         # QTableWidgetItems on every keystroke/filter/sort (the old beach-ball).
         favorites_set = set(self.vm.favorite_music_ids())
-        playable_set = {r.music_id for r in self.current_rows if self._record_has_playable_pointer(r)}
+        playable_set = {r.music_id for r in self.current_rows if r.has_playable_pointer}
         self.table.library_model().set_rows(self.current_rows, favorites=favorites_set, playable=playable_set)
         self.table.horizontalHeader().setSortIndicator(self.library_sort_column, self.library_sort_order)
         if self.current_rows:
@@ -4412,52 +4430,30 @@ class SoundVaultWindow(QMainWindow):
     def _sort_library_rows(self) -> None:
         reverse = self.library_sort_order == Qt.SortOrder.DescendingOrder
         favorites_set = set(self.vm.favorite_music_ids()) if self.library_sort_column == 0 else frozenset()
-
-        def sort_key(record):
-            match self.library_sort_column:
-                case 0:
-                    return 1 if record.music_id in favorites_set else 0
-                case 1:
-                    return 1 if self._record_has_playable_pointer(record) else 0
-                case 2:
-                    return (record.title or record.music_id or "").lower()
-                case 3:
-                    return (record.artist or "").lower()
-                case 4:
-                    return (record.status or "").lower()
-                case 5:
-                    return record.added_at or ""
-                case 6:
-                    return record.packaged_at or ""
-                case 7:
-                    return record.usage_count if record.usage_count is not None else -1
-                case 8:
-                    return record.associated_video_count
-                case 9:
-                    return 1 if self._record_has_playable_pointer(record) else 0
-                case 10:
-                    return (", ".join(record.tags[:3]) or record.status or "").lower()
-                case 100:  # BPM_SORT_KEY; unknown tempos sort last
-                    return record.bpm if record.bpm is not None else float("inf")
-                case _:
-                    return (record.title or record.music_id or "").lower()
-
-        self.current_rows.sort(key=lambda record: (sort_key(record), record.music_id), reverse=reverse)
+        by_title = lambda record: (record.title or record.music_id or "").lower()  # noqa: E731 - a table of sort keys
+        by_playable = lambda record: record.has_playable_pointer  # noqa: E731
+        sort_key = {
+            0: lambda record: record.music_id in favorites_set,
+            1: by_playable,
+            2: by_title,
+            3: lambda record: (record.artist or "").lower(),
+            4: lambda record: (record.status or "").lower(),
+            5: lambda record: record.added_at or "",
+            6: lambda record: record.packaged_at or "",
+            7: lambda record: record.usage_count if record.usage_count is not None else -1,
+            8: attrgetter("associated_video_count"),
+            9: by_playable,
+            10: lambda record: (", ".join(record.tags[:3]) or record.status or "").lower(),
+            BPM_SORT_KEY: lambda record: record.bpm if record.bpm is not None else float("inf"),  # unknown tempos sort last
+        }.get(self.library_sort_column, by_title)
+        # Equal keys order by music_id. Sorts are stable, also in reverse, so this is the
+        # same as sorting by (key, music_id) but compares plain values.
+        self.current_rows.sort(key=attrgetter("music_id"), reverse=reverse)
+        self.current_rows.sort(key=sort_key, reverse=reverse)
 
     @staticmethod
     def _record_has_playable_pointer(record) -> bool:
-        if record.local_audio_path is not None:
-            return True
-        if not isinstance(record.raw, dict):
-            return False
-        for key in ("preview_url", "audio_url", "media_url"):
-            value = record.raw.get(key)
-            if isinstance(value, str) and value.startswith(("http://", "https://")):
-                return True
-        paths = record.raw.get("paths")
-        if not isinstance(paths, dict):
-            return False
-        return any(paths.get(key) for key in ("audio", "preview", "preview_audio", "m4a", "file"))
+        return record.has_playable_pointer
 
     def _selected_music_id(self) -> str | None:
         selected_rows = self.table.selectionModel().selectedRows() if self.table.selectionModel() is not None else []
@@ -4496,12 +4492,7 @@ class SoundVaultWindow(QMainWindow):
         return tuple(out)
 
     def _restore_library_selection(self, selected_music_id: str | None, scroll_value: int) -> None:
-        target_row = 0
-        if selected_music_id:
-            for row_idx in range(self.table.rowCount()):
-                if self.table.music_id_at(row_idx) == selected_music_id:
-                    target_row = row_idx
-                    break
+        target_row = max(0, self._row_for_music_id(selected_music_id)) if selected_music_id else 0
         self.table.clearSelection()
         self.table.selectRow(target_row)
         self._library_view().verticalScrollBar().setValue(scroll_value)
@@ -6778,6 +6769,21 @@ class SoundVaultWindow(QMainWindow):
         )
         if resp == QMessageBox.StandardButton.Yes:
             self.download_and_import()
+
+
+def _with_installed_fonts(stylesheet: str) -> str:
+    """Drop font families this Mac does not have from the font lists. Qt skips them anyway,
+    but looking for a missing one costs about 0.3 s at launch."""
+    from PySide6.QtGui import QFontDatabase
+
+    installed = set(QFontDatabase.families())
+
+    def keep(match: "re.Match[str]") -> str:
+        names = [name.strip() for name in match.group(1).split(",")]
+        found = [name for name in names if name.strip('"') in installed]
+        return f"font-family: {', '.join(found or names)};"
+
+    return re.sub(r"font-family:([^;]+);", keep, stylesheet)
 
 
 STYLESHEET = """
