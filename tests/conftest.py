@@ -34,6 +34,15 @@ def _isolate_app_data(tmp_path_factory):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_public_pages(monkeypatch):
+    """Imports ask the platform's public page about the post; tests give their own page."""
+    def refuse(url, headers=None):
+        raise OSError(f"no network in tests: {url}")
+
+    monkeypatch.setattr("sound_vault.ingest.source_info.fetch_page", refuse)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _tear_down_qt_before_exit():
     """Destroy every leftover window while the QApplication still exists.

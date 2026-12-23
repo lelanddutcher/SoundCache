@@ -303,6 +303,8 @@ def package_sound(
         "song_artist": str(info.get("song_artist") or "").strip(),
         "album": str(info.get("album") or "").strip(),
         "is_commercial": info.get("is_commercial"),
+        "post": info.get("post") or {},
+        "native_sound": info.get("native_sound") or {},
         "user_notes": user_notes,
         "tags": tags,
         "status": status,
