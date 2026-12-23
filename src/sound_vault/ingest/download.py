@@ -232,7 +232,7 @@ class PlaywrightCaptureDownloader:
             ok=True, audio_path=target, info=self._read_capture_meta(dest_dir, music_id), method="playwright"
         )
 
-    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str) -> dict:
+    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str, should_stop: Any = None) -> dict:
         """Scrape only the music-page metadata + cover (no audio download).
 
         Used by the re-enrich worker to refresh title/author/cover/usage for an
@@ -244,7 +244,7 @@ class PlaywrightCaptureDownloader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         cmd = ["node", str(self.node_script), url, str(dest_dir), music_id, str(self.storage_state), "meta-only"]
         try:
-            self._invoke_runner(cmd)
+            self._invoke_runner(cmd, should_stop)
         except Exception:  # noqa: BLE001 - best-effort enrichment
             return {}
         return self._read_capture_meta(dest_dir, music_id)
@@ -307,12 +307,12 @@ class CompositeDownloader:
         self.fallback = fallback
         self.should_fallback = should_fallback
 
-    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str) -> dict:
+    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str, should_stop: Any = None) -> dict:
         """Delegate a metadata-only scrape to the Playwright fallback, if present."""
         fn = getattr(self.fallback, "capture_metadata_only", None)
         if fn is None:
             return {}
-        return fn(url, dest_dir=dest_dir, music_id=music_id)
+        return fn(url, dest_dir=dest_dir, music_id=music_id, **({"should_stop": should_stop} if should_stop else {}))
 
     def download(
         self, url: str, *, dest_dir: Path, basename: str, source_id: str | None = None, **extra: Any

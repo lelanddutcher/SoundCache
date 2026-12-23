@@ -1612,6 +1612,62 @@ class _AnalysisWorker(QThread):
         write_event("gui.analysis_backfill_done", done=str(done), analyzed=str(ok))
 
 
+class _SongLookupWorker(QThread):
+    """Asks TikTok for the song behind each sound, one page every few minutes.
+
+    Slow on purpose: each question opens a TikTok page with the user's login, and
+    thousands in a row could get the account limited. When several in a row stay without
+    an answer, it stops asking for some hours. It continues at the next launch."""
+
+    DELAY_SECONDS = (90, 210)
+    MISSES_BEFORE_PAUSE = 5
+    PAUSE_SECONDS = 6 * 3600
+    MAX_MISSES = 3  # per sound, over all launches
+
+    answered = Signal(str, bool)  # music_id, has a song
+    missed = Signal(str)
+
+    def __init__(self, vm, *, misses, busy, parent=None) -> None:
+        super().__init__(parent)
+        self._vm = vm
+        self._misses = dict(misses)
+        self._busy = busy  # callable: an import uses the browser now
+
+    def _sleep(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not self.isInterruptionRequested():
+            self.msleep(250)
+
+    def run(self) -> None:
+        in_a_row = 0
+        todo = [m for m in self._vm.songs_to_look_up() if self._misses.get(m, 0) < self.MAX_MISSES]
+        write_event("gui.song_lookup_started", count=str(len(todo)))
+        for music_id in todo:
+            self._sleep(random.uniform(*self.DELAY_SECONDS))
+            while not self.isInterruptionRequested() and (self._busy() or not self._vm.vault_root.is_dir()):
+                self._sleep(60)
+            if self.isInterruptionRequested():
+                return
+            try:
+                has_song = self._vm.look_up_song(music_id, should_stop=self.isInterruptionRequested)
+            except Exception as exc:  # noqa: BLE001 - one bad sound shouldn't stop the rest
+                write_event("gui.song_lookup_error", music_id=music_id, **exception_fields(exc))
+                has_song = None
+            if self.isInterruptionRequested():
+                return
+            if has_song is not None:
+                in_a_row = 0
+                self.answered.emit(music_id, has_song)
+                continue
+            in_a_row += 1
+            self.missed.emit(music_id)
+            if in_a_row >= self.MISSES_BEFORE_PAUSE:
+                write_event("gui.song_lookup_paused", seconds=str(self.PAUSE_SECONDS))
+                in_a_row = 0
+                self._sleep(self.PAUSE_SECONDS)
+        write_event("gui.song_lookup_done")
+
+
 class _TranscriptionQueueWorker(QThread):
     """Persistent ASR consumer: transcribes each sound the moment it finishes
     downloading, so transcription runs concurrently with the (deliberately throttled,
@@ -2095,6 +2151,7 @@ class SoundVaultWindow(QMainWindow):
         self.library_sort_order = Qt.SortOrder.DescendingOrder
         self.continuous_play_enabled = False
         self._index_future = None
+        self._song_worker: _SongLookupWorker | None = None
         self._index_timer = QTimer(self)
         self._index_timer.setInterval(150)
         self._index_timer.timeout.connect(self._finish_async_index)
@@ -2468,6 +2525,7 @@ class SoundVaultWindow(QMainWindow):
             ("smart:missing_audio", "Missing audio", "Sounds with no local audio"),
             ("smart:high_popularity", "100K+ uses", "Popular sounds"),
             ("smart:has_videos", "Has example videos", "Sounds with associated videos"),
+            ("smart:has_song", "Full song on Spotify", "Sounds that TikTok matched to a released song"),
         ]
         for target_id, label, tooltip in sidebar_rows:
             button = LibraryDropButton(label, target_id, self.library_section)
@@ -2508,6 +2566,7 @@ class SoundVaultWindow(QMainWindow):
             "smart:missing_audio": sum(1 for r in records if r.local_audio_path is None),
             "smart:high_popularity": sum(1 for r in records if (r.usage_count or 0) >= 100_000),
             "smart:has_videos": sum(1 for r in records if r.associated_video_count > 0),
+            "smart:has_song": len(self.vm.db.search_ids("", ordered=False, media_filter="has_song")),
         }
         known = {r.music_id for r in records}
         for bin_row in self.vm.library_bins():
@@ -2541,6 +2600,8 @@ class SoundVaultWindow(QMainWindow):
             self._set_combo_by_data(self.usage_filter, "over_100k")
         elif value == "smart:has_videos":
             self._set_combo_by_data(self.media_filter, "has_videos")
+        elif value == "smart:has_song":
+            self._set_combo_by_data(self.media_filter, "has_song")
         elif value in {"all", "favorites"} or value.startswith("bin:"):
             self._set_combo_by_data(self.media_filter, "all")
             self._set_combo_by_data(self.usage_filter, "all")
@@ -2669,6 +2730,7 @@ class SoundVaultWindow(QMainWindow):
         self.media_filter.addItem("Missing transcript (any)", "missing_transcript")
         self.media_filter.addItem("  ↳ Not transcribed yet", "pending_transcript")
         self.media_filter.addItem("  ↳ Instrumental (no speech)", "empty_transcript")
+        self.media_filter.addItem("Full song on Spotify", "has_song")
         self.media_filter.addItem("Has associated videos", "has_videos")
         self.media_filter.addItem("Missing associated videos", "missing_videos")
         self.media_filter.addItem("Has evidence", "has_evidence")
@@ -3774,7 +3836,7 @@ class SoundVaultWindow(QMainWindow):
         # crash Qt with SIGABRT.
         workers = [
             getattr(self, name, None)
-            for name in ("_poll_worker", "_import_worker", "_transcribe_worker", "_transcribe_queue_worker", "_analysis_worker")
+            for name in ("_poll_worker", "_import_worker", "_transcribe_worker", "_transcribe_queue_worker", "_analysis_worker", "_song_worker")
         ]
         for worker in workers:
             if worker is not None and worker.isRunning():
@@ -3801,7 +3863,7 @@ class SoundVaultWindow(QMainWindow):
         self._set_combo_by_data(self.status_filter, str(state.get("status_filter") or "all"))
         self._set_combo_by_data(self.usage_filter, str(state.get("usage_filter") or "all"))
         self.active_library_filter = str(state.get("library_filter") or "all")
-        valid_filters = {"all", "favorites", "smart:needs_transcript", "smart:instrumental", "smart:missing_audio", "smart:high_popularity", "smart:has_videos"}
+        valid_filters = {"all", "favorites", "smart:needs_transcript", "smart:instrumental", "smart:missing_audio", "smart:high_popularity", "smart:has_videos", "smart:has_song"}
         valid_filters.update(f"bin:{bin_row.id}" for bin_row in self.vm.library_bins())
         if self.active_library_filter not in valid_filters:
             self.active_library_filter = "all"
@@ -3920,6 +3982,8 @@ class SoundVaultWindow(QMainWindow):
         old_vm = getattr(self, "vm", None)
         if old_vm is not None:
             old_vm.close()
+        if self._song_worker is not None:  # it starts again for the new vault
+            self._song_worker.requestInterruption()
         # The previous vault's index rebuild may still be running on its (now
         # shut-down) executor. Drop our handle so (a) rebuild_index() doesn't
         # early-return "already running" and skip the new vault, and (b) the stale
@@ -4000,6 +4064,7 @@ class SoundVaultWindow(QMainWindow):
             ("Missing audio", "smart:missing_audio"),
             ("100K+ uses", "smart:high_popularity"),
             ("Has example videos", "smart:has_videos"),
+            ("Full song on Spotify", "smart:has_song"),
         ):
             self._add_action(filter_menu, label, lambda v=value: self.apply_library_filter(v))
         view_menu.addSeparator()
@@ -4009,6 +4074,9 @@ class SoundVaultWindow(QMainWindow):
         self._add_action(vault_menu, "Connect TikTok…", self.open_tiktok_connect)
         self._add_action(vault_menu, "Rebuild Index", lambda: self.rebuild_index(full=True))
         self._add_action(vault_menu, "Transcribe Pending Sounds", lambda: self._start_backlog_transcription(force=True))
+        self.song_lookup_action = self._add_action(vault_menu, "Find Songs for the Whole Library", self.toggle_song_lookup)
+        self.song_lookup_action.setCheckable(True)
+        self.song_lookup_action.setChecked(self.settings.song_lookup_enabled())
         self._add_action(vault_menu, "Vault Info…", self.show_vault_info)
         vault_menu.addSeparator()
         self._add_action(vault_menu, "Repair Names for Portability…", self.repair_folder_portability)
@@ -4298,6 +4366,7 @@ class SoundVaultWindow(QMainWindow):
             # before transcription was wired up (or in an older build).
             QTimer.singleShot(1500, self._start_backlog_transcription)
             QTimer.singleShot(2500, self._start_analysis_backfill)
+            self._start_song_lookup()
         except Exception as exc:
             self.worker_label.setText(f"Worker\nindex error: {exc}")
             self.stats_label.setText("index failed")
@@ -4975,6 +5044,59 @@ class SoundVaultWindow(QMainWindow):
                 self._show_song(self.current_preview_record)
 
         QTimer.singleShot(500, _check)
+
+    def toggle_song_lookup(self) -> None:
+        """Vault menu: look up the song behind every sound, slowly, in the background."""
+        turn_on = not self.settings.song_lookup_enabled()
+        if turn_on:
+            choice = QMessageBox.question(
+                self,
+                "Find songs for the whole library",
+                "Sound Cache asks TikTok which released song is behind each sound. While the app is "
+                "open, it opens one TikTok page every few minutes with your login. A large library "
+                "takes several days. You can turn this off at any time.",
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            )
+            turn_on = choice == QMessageBox.StandardButton.Ok
+        self.settings.set_song_lookup_enabled(turn_on)
+        self.song_lookup_action.setChecked(turn_on)
+        if turn_on:
+            self._start_song_lookup()
+        elif self._song_worker is not None:
+            self._song_worker.requestInterruption()
+
+    def _start_song_lookup(self) -> None:
+        if not self.settings.song_lookup_enabled() or _env_flag("SOUND_VAULT_SAFE_MODE"):
+            return
+        if self._song_worker is not None:
+            return
+        worker = _SongLookupWorker(
+            self.vm,
+            misses=self.settings.song_lookup_misses(),
+            busy=lambda: getattr(self, "_import_worker", None) is not None,
+            parent=self,
+        )
+        worker.answered.connect(self._on_song_answered)
+        worker.missed.connect(self.settings.add_song_lookup_miss)
+        worker.finished.connect(self._on_song_lookup_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._song_worker = worker
+        worker.start()
+
+    def _on_song_lookup_finished(self) -> None:
+        stopped, self._song_worker = self._song_worker, None
+        # Turned off and on again while the old one was still stopping.
+        if stopped is not None and stopped.isInterruptionRequested() and self.isVisible():
+            self._start_song_lookup()
+
+    def _on_song_answered(self, music_id: str, _has_song: bool) -> None:
+        self._update_sidebar_counts()
+        shown = self.current_preview_record
+        if shown is not None and shown.music_id == music_id:
+            fresh = self.vm.db.get(music_id)
+            if fresh is not None:
+                self.current_preview_record = fresh
+                self._show_song(fresh)
 
     def find_selected_on_youtube(self) -> None:
         raw = getattr(self.current_preview_record, "raw", None) or {}

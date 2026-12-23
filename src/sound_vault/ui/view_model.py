@@ -468,13 +468,34 @@ class LibraryViewModel:
                     self._records_by_id[record.music_id] = refreshed
         return summary
 
-    def _reenrich_incomplete(self, music_ids, limit: int) -> dict:
+    def songs_to_look_up(self) -> list[str]:
+        """TikTok sounds that were never checked for a released song, newest first."""
+        with self._lock:
+            records = list(self._records_by_id.values())
+        todo = [
+            r for r in records
+            if r.folder_path and "tiktok.com/" in (r.canonical_url or "")
+            and not (r.raw.get("song_checked_at") or r.raw.get("spotify_url"))
+        ]
+        return [r.music_id for r in sorted(todo, key=lambda r: r.added_at or r.packaged_at, reverse=True)]
+
+    def look_up_song(self, music_id: str, *, should_stop: "Callable[[], bool] | None" = None) -> bool | None:
+        """Ask TikTok for the song behind one sound. True: it has one. False: it has none.
+        None: no answer, so ask again another time."""
+        self._reenrich_incomplete([music_id], 1, should_stop)
+        record = self.db.get(music_id)
+        raw = record.raw if record is not None else {}
+        return bool(raw.get("spotify_url")) if raw.get("song_checked_at") else None
+
+    def _reenrich_incomplete(self, music_ids, limit: int, should_stop: "Callable[[], bool] | None" = None) -> dict:
         import tempfile
 
         from sound_vault.ingest.factory import build_ingest_service
         from sound_vault.workers.oembed import fetch_sound_metadata
 
-        service = build_ingest_service(vault_root=self.vault_root, db=self.db)
+        # A question about named sounds must not load the speech model.
+        options = {"transcriber": None} if music_ids else {}
+        service = build_ingest_service(vault_root=self.vault_root, db=self.db, **options)
         downloader = service.downloader
         if music_ids:  # asked for by name: check them even when nothing looks missing
             targets = [r for r in (self.db.get(str(m)) for m in music_ids) if r is not None and r.folder_path]
@@ -489,7 +510,7 @@ class LibraryViewModel:
                         merged: dict[str, Any] = {}
                         cap = getattr(downloader, "capture_metadata_only", None)
                         if cap is not None and url:
-                            info = cap(url, dest_dir=Path(_td), music_id=_mid)
+                            info = cap(url, dest_dir=Path(_td), music_id=_mid, should_stop=should_stop)
                             author = info.get("artist") or info.get("uploader") or ""
                             merged = {
                                 "title": info.get("title") or "",

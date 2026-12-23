@@ -463,12 +463,15 @@ class IngestService:
         meta_path = folder / "metadata.json"
         if not meta_path.exists():
             return {"status": "skipped", "music_id": music_id, "reason": "no metadata.json"}
+        # Everything slow comes before the read, so that a note saved meanwhile is not
+        # overwritten with the older file.
+        enriched = fetch_meta(canonical_url) or {}
+        song = song_fields(enriched) if enriched.get("spotify_url") else {}
         try:
             metadata = read_json_lenient(meta_path)
         except (OSError, json.JSONDecodeError) as exc:
             return {"status": "failed", "music_id": music_id, "reason": f"unreadable metadata: {exc}"}
 
-        enriched = fetch_meta(canonical_url) or {}
         filled: list[str] = []
 
         author = str(enriched.get("author") or enriched.get("author_name") or "").strip()
@@ -516,7 +519,7 @@ class IngestService:
 
         if "spotify_url" in enriched:
             if enriched["spotify_url"] and not metadata.get("spotify_url"):
-                metadata.update(song_fields(enriched))
+                metadata.update(song)
                 filled.append("song")
             elif not metadata.get("song_checked_at"):
                 filled.append("song check")
@@ -524,7 +527,8 @@ class IngestService:
 
         # Persist the metadata-gap fills first (transcription re-reads this file).
         if filled:
-            metadata["packaged_at"] = self._now()
+            # Not packaged_at: the library lists the newest first by it, and this sound is not new.
+            metadata["enriched_at"] = self._now()
             atomic_write_json(meta_path, metadata)
 
         # Transcript is its own gap: transcribe existing audio in place if missing.
