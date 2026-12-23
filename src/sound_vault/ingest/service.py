@@ -20,6 +20,7 @@ from sound_vault.ingest.download import AudioDownloader
 from sound_vault.ingest.package import PackagedSound, Tagger, ffmpeg_embed_tags, package_sound
 from sound_vault.ingest.resolve import ResolvedSource, resolve
 from sound_vault.ingest.shortcut_inbox import ShortcutInboxItem, ShortcutInboxStore
+from sound_vault.ingest.song import song_fields
 from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
 
 ResolveSource = Callable[[str], ResolvedSource]
@@ -394,6 +395,8 @@ class IngestService:
             thumb = self._download_thumbnail(str(info["thumbnail"]), work, music_id)
             if thumb is not None:
                 info["cover_path"] = str(thumb)
+        if info.get("spotify_url"):
+            info.update(song_fields(info))
         return package_sound(
             vault_root=self.vault_root,
             music_id=music_id,
@@ -510,6 +513,14 @@ class IngestService:
                     filled.append("artwork")
                 except OSError:
                     pass
+
+        if "spotify_url" in enriched:
+            if enriched["spotify_url"] and not metadata.get("spotify_url"):
+                metadata.update(song_fields(enriched))
+                filled.append("song")
+            elif not metadata.get("song_checked_at"):
+                filled.append("song check")
+            metadata["song_checked_at"] = self._now()
 
         # Persist the metadata-gap fills first (transcription re-reads this file).
         if filled:

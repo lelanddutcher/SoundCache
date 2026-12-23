@@ -3145,6 +3145,18 @@ class SoundVaultWindow(QMainWindow):
         self.open_spotify.setObjectName("spotifyButton")
         self.open_spotify.setVisible(False)
         self.open_spotify.clicked.connect(self.open_selected_spotify)
+        self.find_on_youtube = QPushButton("Find on YouTube")
+        self.find_on_youtube.setVisible(False)
+        self.find_on_youtube.clicked.connect(self.find_selected_on_youtube)
+        self.song_label = QLabel()
+        self.song_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.song_label.setWordWrap(True)
+        self.song_label.setVisible(False)
+        self._make_label_selectable(self.song_label)
+        self.find_song = QPushButton("Find the full song")
+        self.find_song.setToolTip("Ask TikTok which released song this sound comes from")
+        self.find_song.setVisible(False)
+        self.find_song.clicked.connect(self.find_selected_song)
         self.open_folder = QPushButton("Open folder")
         self.open_folder.setEnabled(False)
         self.open_folder.clicked.connect(self.open_selected_folder)
@@ -3199,13 +3211,19 @@ class SoundVaultWindow(QMainWindow):
         action_col.setSpacing(6)
         self.open_tiktok_sound.setObjectName("previewPrimary")
         action_col.addWidget(self.open_tiktok_sound)
-        action_col.addWidget(self.open_spotify)
+        action_col.addWidget(self.song_label)
+        song_row = QHBoxLayout()
+        song_row.setSpacing(6)
+        song_row.addWidget(self.open_spotify, 1)
+        song_row.addWidget(self.find_on_youtube, 1)
+        action_col.addLayout(song_row)
+        action_col.addWidget(self.find_song)
         secondary = QHBoxLayout()
         secondary.setSpacing(6)
         secondary.addWidget(self.copy_metadata, 1)
         secondary.addWidget(self.open_folder, 1)
         action_col.addLayout(secondary)
-        for _btn in (self.copy_metadata, self.open_tiktok_sound, self.open_spotify, self.open_folder, self.open_video, self.open_video_url):
+        for _btn in (self.copy_metadata, self.open_tiktok_sound, self.open_spotify, self.find_on_youtube, self.find_song, self.open_folder, self.open_video, self.open_video_url):
             _btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             _btn.setMinimumHeight(32)
         # One vertical rhythm: explicit gaps between blocks instead of a uniform spacing.
@@ -4536,7 +4554,7 @@ class SoundVaultWindow(QMainWindow):
         self.open_video_url.setEnabled(False)
         self.open_folder.setEnabled(False)
         self.open_tiktok_sound.setEnabled(False)
-        self.open_spotify.setVisible(False)
+        self._show_song(None)
         self.copy_metadata.setEnabled(False)
         self.progress_slider.setRange(0, 0)
         self.time_label.setText("0:00 / 0:00")
@@ -4614,7 +4632,7 @@ class SoundVaultWindow(QMainWindow):
         self._populate_videos(record)
         self.open_folder.setEnabled(record.folder_path is not None)
         self.open_tiktok_sound.setEnabled(self._sound_url_for_record(record) is not None)
-        self.open_spotify.setVisible(self._spotify_url_for_record(record) is not None)
+        self._show_song(record)
         self.copy_metadata.setEnabled(True)
         self._set_preview_stats(record)
         target = self.vm.play_target_for(record)
@@ -4921,6 +4939,59 @@ class SoundVaultWindow(QMainWindow):
         if parsed.scheme.lower() == "https" and (host == "spotify.com" or host.endswith(".spotify.com")):
             return url
         return None
+
+    def _show_song(self, record) -> None:
+        """The released song behind the sound: its name and links, or a button to look for it."""
+        raw = getattr(record, "raw", None)
+        raw = raw if isinstance(raw, dict) else {}
+        spotify = self._spotify_url_for_record(record) if record is not None else None
+        title, artist = str(raw.get("song_title") or ""), str(raw.get("song_artist") or "")
+        checked = bool(raw.get("song_checked_at"))
+        if spotify and title:
+            text = f"TikTok matched this to {title} by {artist}."
+        elif spotify:
+            text = "TikTok matched this to a song on Spotify."
+        else:
+            text = "TikTok has no song match for this sound." if checked else ""
+        self.song_label.setText(text)
+        self.song_label.setVisible(bool(text))
+        self.open_spotify.setVisible(spotify is not None)
+        self.find_on_youtube.setVisible(bool(spotify and title))
+        is_tiktok = record is not None and "tiktok.com/music/" in str(getattr(record, "canonical_url", "") or "")
+        self.find_song.setVisible(is_tiktok and not spotify and not checked)
+        self.find_song.setEnabled(True)
+        self.find_song.setText("Find the full song")
+
+    def find_selected_song(self) -> None:
+        record = self.current_preview_record
+        if record is None:
+            return
+        self.find_song.setEnabled(False)
+        self.find_song.setText("Asking TikTok…")
+        future, music_id = self.vm.reenrich_incomplete_async(music_ids=[record.music_id]), record.music_id
+
+        def _check() -> None:
+            if not future.done():
+                QTimer.singleShot(500, _check)
+                return
+            fresh = self.vm.db.get(music_id)
+            found = fresh is not None and (self._spotify_url_for_record(fresh) or (fresh.raw or {}).get("song_checked_at"))
+            if not found:
+                self.statusBar().showMessage("TikTok didn't answer. Try again in a moment.", 5000)
+            shown = self.current_preview_record
+            if shown is not None and shown.music_id == music_id:
+                self.current_preview_record = fresh or shown
+                self._show_song(self.current_preview_record)
+
+        QTimer.singleShot(500, _check)
+
+    def find_selected_on_youtube(self) -> None:
+        raw = getattr(self.current_preview_record, "raw", None) or {}
+        if raw.get("song_title"):
+            from sound_vault.ingest.song import youtube_search_url
+
+            url = youtube_search_url(str(raw["song_title"]), str(raw.get("song_artist") or ""))
+            self._open_web_url(url, success_msg="Opened YouTube search")
 
     def open_selected_spotify(self) -> None:
         if self.current_preview_record is None:

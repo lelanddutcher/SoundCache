@@ -286,6 +286,8 @@ class PlaywrightCaptureDownloader:
                 "sound_duration": meta.get("soundDuration"),
                 # "Add to Spotify" link for published tracks, if TikTok showed one.
                 "spotify_url": str(meta.get("spotifyUrl") or "").strip(),
+                "album": str(meta.get("album") or "").strip(),
+                "is_commercial": meta.get("copyrighted"),
             }
         )
         return info

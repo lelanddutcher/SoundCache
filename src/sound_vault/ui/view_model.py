@@ -423,10 +423,10 @@ class LibraryViewModel:
 
         service = build_ingest_service(vault_root=self.vault_root, db=self.db)
         downloader = service.downloader
-        targets = self.sounds_needing_enrichment(limit=limit)
-        if music_ids:
-            wanted = {str(m) for m in music_ids}
-            targets = [r for r in targets if r.music_id in wanted]
+        if music_ids:  # asked for by name: check them even when nothing looks missing
+            targets = [r for r in (self.db.get(str(m)) for m in music_ids) if r is not None and r.folder_path]
+        else:
+            targets = self.sounds_needing_enrichment(limit=limit)
 
         summary = {"scanned": len(targets), "enriched": 0, "unchanged": 0, "failed": 0, "details": []}
         for record in targets:
@@ -445,6 +445,8 @@ class LibraryViewModel:
                                 "cover_path": info.get("cover_path") or "",
                                 "source_provider": info.get("source_provider") or "",
                             }
+                            if info.get("is_commercial") is not None:  # TikTok's own record arrived, so "no song" is an answer too
+                                merged |= {k: info.get(k) for k in ("spotify_url", "album", "is_commercial")}
                         if not merged.get("author") or not merged.get("title"):
                             ext = fetch_sound_metadata(url) if url else {}
                             if not merged.get("author") and ext.get("author_name"):
