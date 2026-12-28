@@ -1,4 +1,4 @@
-"""Client-side opt-in save-event reporter for the global leaderboard.
+"""Client-side save-event reporter for the global leaderboard.
 
 Posts ONLY anonymized data — sound id + platform + title/artist. No device
 secret, no account, no file paths, no personal identifiers. Reporting is best

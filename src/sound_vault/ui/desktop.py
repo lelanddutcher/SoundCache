@@ -1286,7 +1286,7 @@ class SettingsDialog(QDialog):
         name_songs_note.setContentsMargins(26, 0, 0, 0)
         account_layout.addWidget(name_songs_note)
         account_layout.addWidget(self.telemetry_checkbox)
-        telemetry_note = QLabel("Off unless you turn it on. Sends the sound ID, platform, title and artist. No account information.")
+        telemetry_note = QLabel("On unless you turn it off. Sends the sound ID, platform, title and artist. No account information.")
         telemetry_note.setObjectName("muted")
         telemetry_note.setWordWrap(True)
         telemetry_note.setContentsMargins(26, 0, 0, 0)  # under the checkbox label, not its box

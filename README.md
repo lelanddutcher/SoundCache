@@ -73,7 +73,7 @@ Your sounds, notes, and TikTok and YouTube logins stay on your Mac. There is no 
 
 **Shazam.** When you ask for the name of a song, Shazam, a service of Apple, gets a sound print of a few seconds. It does not get the audio. Naming the whole library is off unless you turn on **Name songs with Shazam** in **Settings**. Finding copies happens on your Mac and sends nothing.
 
-**Leaderboard. This is off unless you turn it on.** If you turn it on, the app sends the ID, platform, title and artist of each sound you save to a public "most saved" list. The server keeps these with the time of the save. It sends no account, file path or pairing code. The setting is **Share my saves on the public leaderboard**, in **Settings**. In version 0.5.0 and earlier it was on unless you turned it off.
+**Leaderboard. This is on unless you turn it off.** The app sends the ID, platform, title and artist of each sound you save to a public "most saved" list. The server keeps these with the time of the save. It sends no account, file path or pairing code. To turn it off, clear **Share my saves on the public leaderboard** in **Settings**. Version 0.5.1 had it off. If you turned it off yourself, it stays off.
 
 The app also checks soundcache.io for updates. It downloads speech models from Hugging Face the first time it needs them.
 

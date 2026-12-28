@@ -213,10 +213,13 @@ class AppSettings:
         return f"Relay configured\n{base_url}\n{_mask_pair_code(pair_code)}"
 
     def telemetry_enabled(self) -> bool:
-        # Opt-in: the privacy policy promises that nothing is sent until the user turns this on.
-        # Up to 0.5.0 the box was ticked by default and saving Settings stored it under
-        # "telemetry_enabled", so that value is not a choice and is ignored.
-        return bool(self._data.get("leaderboard_opt_in", False))
+        # On unless the user turned it off. The privacy policy, the README and the note in
+        # Settings say the same: change them together. An "off" always stays off, also one
+        # stored up to 0.5.0, which used the name "telemetry_enabled".
+        value = self._data.get("leaderboard_opt_in")
+        if value is None:
+            value = self._data.get("telemetry_enabled")
+        return True if value is None else bool(value)
 
     def set_telemetry_enabled(self, enabled: bool) -> None:
         self._data["leaderboard_opt_in"] = bool(enabled)
