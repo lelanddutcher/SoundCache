@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+from sound_vault.diagnostics import write_event
+from sound_vault.ingest.source_info import from_ytdlp
 from sound_vault.vault.metadata_io import read_json_lenient
 from pathlib import Path
 import shutil
@@ -51,20 +53,45 @@ def _clean_info(info: dict | None) -> dict:
         ),
         "artist": info.get("artist") or info.get("creator") or "",
         "track": info.get("track") or "",
+        "album": info.get("album") or "",
+        "extractor": info.get("extractor_key") or "",
         "duration": info.get("duration"),
         "ext": info.get("ext"),
         "webpage_url": info.get("webpage_url") or info.get("original_url") or "",
         "thumbnail": info.get("thumbnail") or "",
         "view_count": info.get("view_count"),
         "like_count": info.get("like_count"),
+        **from_ytdlp(info),
     }
+
+
+# YouTube hides its audio links behind a small JavaScript puzzle. yt-dlp looks only for Deno
+# unless told otherwise, and the app ships Node.
+JS_RUNTIMES: dict[str, dict] = {"deno": {}, "node": {}}
 
 
 def _real_extract(url: str, opts: dict) -> dict:
     import yt_dlp  # imported lazily so the package imports without the ingest extra
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with yt_dlp.YoutubeDL({"js_runtimes": JS_RUNTIMES, **opts}) as ydl:
         return ydl.extract_info(url, download=True)
+
+
+def _extract_with_login(extract: ExtractFn, url: str, opts: dict) -> dict:
+    """Try without a login, and with the saved YouTube session only when YouTube asks for it:
+    an account that downloads a lot can get limited."""
+    from sound_vault.ingest import youtube_auth
+
+    try:
+        return extract(url, opts)
+    except Exception as exc:  # noqa: BLE001 - raised again unless a login can help
+        if not (youtube_auth.wants_login(str(exc)) and youtube_auth.connection_status().connected):
+            raise
+    write_event("ingest.youtube_login_used")
+    try:
+        return extract(url, {**opts, "cookiefile": str(youtube_auth.state_path())})
+    finally:
+        youtube_auth.harden_state_file()  # yt-dlp writes the renewed cookies back
 
 
 def _has_decodable_audio(path: Path) -> bool | None:
@@ -120,7 +147,7 @@ class YtDlpDownloader:
             ],
         }
         try:
-            info = self._extract(url, opts) or {}
+            info = _extract_with_login(self._extract, url, opts) or {}
         except Exception as exc:  # noqa: BLE001 - surface any yt-dlp/network failure verbatim
             return DownloadResult(
                 ok=False, audio_path=None, info={}, method="yt-dlp", error=f"{type(exc).__name__}: {exc}"
@@ -232,7 +259,7 @@ class PlaywrightCaptureDownloader:
             ok=True, audio_path=target, info=self._read_capture_meta(dest_dir, music_id), method="playwright"
         )
 
-    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str) -> dict:
+    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str, should_stop: Any = None) -> dict:
         """Scrape only the music-page metadata + cover (no audio download).
 
         Used by the re-enrich worker to refresh title/author/cover/usage for an
@@ -244,7 +271,7 @@ class PlaywrightCaptureDownloader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         cmd = ["node", str(self.node_script), url, str(dest_dir), music_id, str(self.storage_state), "meta-only"]
         try:
-            self._invoke_runner(cmd)
+            self._invoke_runner(cmd, should_stop)
         except Exception:  # noqa: BLE001 - best-effort enrichment
             return {}
         return self._read_capture_meta(dest_dir, music_id)
@@ -286,6 +313,8 @@ class PlaywrightCaptureDownloader:
                 "sound_duration": meta.get("soundDuration"),
                 # "Add to Spotify" link for published tracks, if TikTok showed one.
                 "spotify_url": str(meta.get("spotifyUrl") or "").strip(),
+                "album": str(meta.get("album") or "").strip(),
+                "is_commercial": meta.get("copyrighted"),
             }
         )
         return info
@@ -305,12 +334,12 @@ class CompositeDownloader:
         self.fallback = fallback
         self.should_fallback = should_fallback
 
-    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str) -> dict:
+    def capture_metadata_only(self, url: str, *, dest_dir: Path, music_id: str, should_stop: Any = None) -> dict:
         """Delegate a metadata-only scrape to the Playwright fallback, if present."""
         fn = getattr(self.fallback, "capture_metadata_only", None)
         if fn is None:
             return {}
-        return fn(url, dest_dir=dest_dir, music_id=music_id)
+        return fn(url, dest_dir=dest_dir, music_id=music_id, **({"should_stop": should_stop} if should_stop else {}))
 
     def download(
         self, url: str, *, dest_dir: Path, basename: str, source_id: str | None = None, **extra: Any

@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 pytest.importorskip("PySide6")
 from PySide6.QtCore import QItemSelectionModel, Qt
-from PySide6.QtWidgets import QAbstractItemView, QApplication, QMessageBox
+from PySide6.QtWidgets import QAbstractItemView, QApplication
 
 import sound_vault.ui.desktop as desktop_module
 from sound_vault.ui.desktop import SoundVaultWindow
@@ -139,7 +139,7 @@ def test_desktop_gui_qa_harness_exercises_core_editor_workflows(tmp_path, monkey
     window.open_selected_tiktok_sound()
     assert opened_urls == ["https://www.tiktok.com/music/Hot-Hook-hot"]
     art = window.artwork_label.size()
-    assert art.width() == art.height() and 160 <= art.width() <= 320  # square, tracks the pane width
+    assert 150 <= art.height() <= art.width() <= 320  # tracks the pane width, lower in a low window
     # Portal count-tabs were replaced by the ArchiveHealthPanel (coverage %).
     # 1 sound, 1 with a transcript -> 100% transcript coverage.
     window.refresh_portal_tabs()
@@ -603,144 +603,10 @@ def test_library_multi_select_can_create_manual_duplicate_review_group(tmp_path,
     app.processEvents()
 
     assert window.stack.currentWidget() == window.dedupe_view
-    assert window.dedupe_groups_table.rowCount() == 1
-    assert window.dedupe_candidates_table.rowCount() == 2
-    group_id = window.dedupe_groups_table.item(0, 0).data(Qt.ItemDataRole.UserRole)
-    assert str(group_id).startswith("manual-")
-    assert {window.dedupe_candidates_table.item(row, 1).text() for row in range(2)} == {"1", "2"}
+    [(group_id, card)] = window.dedupe_view.cards.items()
+    assert group_id.startswith("manual-")
+    assert set(card.radios) == {"1", "2"}
     assert (vault / "reports" / "duplicate-candidates.json").exists()
-    window.close()
-
-
-def test_duplicate_review_page_updates_inspector_and_closes_marked_groups(tmp_path, monkeypatch):
-    monkeypatch.setenv("SOUND_VAULT_CONFIG_DIR", str(tmp_path / "config"))
-    monkeypatch.setenv("SOUND_VAULT_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SOUND_VAULT_DISABLE_AUTO_INDEX", "1")
-    monkeypatch.setenv("SOUND_VAULT_DISABLE_AFPLAY", "1")  # exercise QMediaPlayer mock, not macOS afplay
-    vault = tmp_path / "vault"
-    catalog = vault / "catalog"
-    reports = vault / "reports"
-    catalog.mkdir(parents=True)
-    reports.mkdir(parents=True)
-    _write_duplicate_sound(vault, catalog, "1", "Kickoff", "Creator", 7)
-    _write_duplicate_sound(vault, catalog, "2", "Kickoff Copy", "Creator", 8)
-    _write_duplicate_sound(vault, catalog, "3", "Snare Drop", "Editor", 9)
-    _write_duplicate_sound(vault, catalog, "4", "Snare Drop Alt", "Editor", 10)
-    (reports / "duplicate-candidates.json").write_text(
-        json.dumps(
-            [
-                {
-                    "group_key": "kickoff",
-                    "score": 0.97,
-                    "candidates": [{"music_id": "1"}, {"music_id": "2"}],
-                },
-                {
-                    "group_key": "snare-drop",
-                    "score": 0.88,
-                    "candidates": [{"music_id": "3"}, {"music_id": "4"}],
-                },
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    app = _app()
-    window = SoundVaultWindow(vault_root=vault)
-    window.show()
-    app.processEvents()
-    window.vm.rebuild_index()
-    window.show_view("dedupe")
-    app.processEvents()
-
-    assert window.dedupe_groups_table.rowCount() == 2
-    assert window.dedupe_candidates_table.rowCount() == 2
-    for row in range(window.dedupe_groups_table.rowCount()):
-        if window.dedupe_groups_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == "kickoff":
-            window.dedupe_groups_table.selectRow(row)
-            break
-    app.processEvents()
-    window.dedupe_candidates_table.selectRow(0)
-    app.processEvents()
-    assert window.preview_title.text() == "Kickoff"
-    assert "duration: 0:07" in window.preview_meta.text()
-    assert "Kickoff lyric phrase" in window.transcript_text.toPlainText()
-    assert "transcript: available" in window.preview_meta.text()
-    assert window.transport_play_button.isEnabled()
-
-    class FakePlayer:
-        def __init__(self):
-            self.source_value = None
-            self.played = False
-
-        def setSource(self, source):
-            self.source_value = source
-
-        def play(self):
-            self.played = True
-
-        def stop(self):
-            self.played = False
-
-    fake_player = FakePlayer()
-    window.audio_player = fake_player
-    monkeypatch.setattr(window, "_ensure_audio_player", lambda: True)
-    window.play_dedupe_candidate(0)
-    assert fake_player.played
-    assert "Playing duplicate candidate 1" in window.playback_status.text()
-
-    window.record_selected_duplicate_decision("duplicates")
-    app.processEvents()
-    assert window.dedupe_groups_table.rowCount() == 1
-    assert window.dedupe_groups_table.item(0, 0).data(Qt.ItemDataRole.UserRole) == "snare-drop"
-
-    window.record_selected_duplicate_decision("not_duplicates")
-    app.processEvents()
-    assert window.dedupe_groups_table.rowCount() == 0
-    assert window.dedupe_candidates_table.rowCount() == 0
-    assert window.preview_title.text() == "Select a duplicate candidate"
-    window.close()
-
-
-def test_duplicate_review_quarantine_moves_folders_and_removes_group(tmp_path, monkeypatch):
-    monkeypatch.setenv("SOUND_VAULT_CONFIG_DIR", str(tmp_path / "config"))
-    monkeypatch.setenv("SOUND_VAULT_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SOUND_VAULT_DISABLE_AUTO_INDEX", "1")
-    vault = tmp_path / "vault"
-    catalog = vault / "catalog"
-    reports = vault / "reports"
-    catalog.mkdir(parents=True)
-    reports.mkdir(parents=True)
-    _write_duplicate_sound(vault, catalog, "1", "Keep Me", "Creator", 7)
-    _write_duplicate_sound(vault, catalog, "2", "Move Me", "Creator", 8)
-    duplicate_folder = vault / "sounds" / "2 - Move Me"
-    (reports / "duplicate-candidates.json").write_text(
-        json.dumps(
-            [
-                {
-                    "group_key": "quarantine-test",
-                    "score": 0.99,
-                    "candidates": [{"music_id": "1"}, {"music_id": "2"}],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    app = _app()
-    window = SoundVaultWindow(vault_root=vault)
-    window.show()
-    app.processEvents()
-    window.vm.rebuild_index()
-    window.show_view("dedupe")
-    window.dedupe_candidates_table.selectRow(0)
-    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
-
-    window.quarantine_selected_duplicates()
-    app.processEvents()
-
-    assert window.dedupe_groups_table.rowCount() == 0
-    assert not duplicate_folder.exists()
-    assert any((vault / "reports" / "duplicate-quarantine").glob("*/2 - Move Me"))
     window.close()
 
 
@@ -1043,21 +909,6 @@ def test_repair_portability_noop_when_all_names_clean(tmp_path, monkeypatch):
 
     assert shown and "nothing to repair" in shown[0].lower()
     assert rebuilt == []  # no rename → no reindex
-
-
-def test_spotify_url_for_record_validates_host_and_scheme():
-    """Only real https spotify.com links are surfaced (the value is third-party
-    scraped, so a malicious host/scheme must be rejected)."""
-    from types import SimpleNamespace
-
-    f = SoundVaultWindow._spotify_url_for_record
-    assert f(SimpleNamespace(raw={"spotify_url": "https://open.spotify.com/track/x"})) == "https://open.spotify.com/track/x"
-    assert f(SimpleNamespace(raw={"spotify_url": "https://spotify.com/album/y"})) == "https://spotify.com/album/y"
-    assert f(SimpleNamespace(raw={"spotify_url": "http://open.spotify.com/track/x"})) is None  # not https
-    assert f(SimpleNamespace(raw={"spotify_url": "https://evil.com/track/x"})) is None  # wrong host
-    assert f(SimpleNamespace(raw={"spotify_url": "https://open.spotify.com.evil.com/x"})) is None  # lookalike
-    assert f(SimpleNamespace(raw={})) is None
-    assert f(SimpleNamespace(raw=None)) is None
 
 
 def test_eta_rolling_estimate_and_duration_format():

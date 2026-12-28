@@ -54,6 +54,8 @@ jobs:
           chmod +x "dist/Sound Cache.app/Contents/Frameworks/bin/"*
       - name: Pinned + verified Chrome for Testing
         run: packaging/add_browser.sh "dist/Sound Cache.app"
+      - name: Song helper
+        run: packaging/build_songid.sh "dist/Sound Cache.app"
       - name: Self-test the frozen app
         run: |
           set -o pipefail

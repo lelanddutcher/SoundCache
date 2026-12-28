@@ -62,22 +62,48 @@ _SSR_SCRIPT_RE = re.compile(
 )
 
 
-def _music_id_from_ssr_html(html: str) -> str | None:
-    """Extract ``itemStruct.music.id`` from a TikTok /video/ page's rehydration JSON.
-    Pure/testable; returns a numeric id string or None."""
+def tiktok_item_from_html(html: str) -> dict:
+    """The post (``itemStruct``) from a TikTok /video/ page's rehydration JSON, or {}."""
     import json as _json
 
     match = _SSR_SCRIPT_RE.search(html or "")
     if not match:
-        return None
+        return {}
     try:
         data = _json.loads(match.group(1))
         scope = (data or {}).get("__DEFAULT_SCOPE__") or {}
         item = ((scope.get("webapp.video-detail") or {}).get("itemInfo") or {}).get("itemStruct") or {}
-        music_id = str(((item.get("music") or {}).get("id") or "")).strip()
     except (ValueError, TypeError, AttributeError):
-        return None
+        return {}
+    return item if isinstance(item, dict) else {}
+
+
+def _music_id_from_ssr_html(html: str) -> str | None:
+    """Extract ``itemStruct.music.id`` from a TikTok /video/ page's rehydration JSON.
+    Pure/testable; returns a numeric id string or None."""
+    music = tiktok_item_from_html(html).get("music")
+    music_id = str((music.get("id") if isinstance(music, dict) else "") or "").strip()
     return music_id if music_id.isdigit() else None
+
+
+def fetch_page(url: str, headers: dict[str, str] | None = None) -> str:
+    """A public page as a browser without a login gets it. Raises on any failure."""
+    if not is_safe_public_url(url):
+        raise ValueError("refused unsafe URL")
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html",
+            "Accept-Language": "en-US,en",
+            **(headers or {}),
+        },
+    )
+    with _OPENER.open(request, timeout=20) as response:  # nosec B310 - validated public URL, safe-redirect handler
+        return response.read(6_000_000).decode("utf-8", "replace")
 
 
 def tiktok_music_id_via_ssr(video_url: str) -> str | None:

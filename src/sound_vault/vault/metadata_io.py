@@ -19,10 +19,12 @@ mount (``/Volumes/zpool``):
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, Iterator
 
 _RAISE = object()
 
@@ -47,6 +49,26 @@ def atomic_write_json(path: Path | str, data: Any, *, indent: int = 2, sort_keys
             pass
         except OSError:
             pass
+
+
+_FILE_LOCKS = tuple(Lock() for _ in range(64))
+
+
+@contextmanager
+def update_json(path: Path | str) -> "Iterator[dict[str, Any]]":
+    """Change a sound's metadata file: ``with update_json(path) as data: data["bpm"] = 120``.
+
+    It reads the file, waits for the block, and writes it, while no other thread changes the
+    same file. So do slow work (listening, asking a site) before the block: with an older copy
+    of the file, a note that the user typed meanwhile would be lost. A file that does not exist
+    starts empty; one that can't be read raises, and stays as it is."""
+    path = Path(path)
+    with _FILE_LOCKS[hash(str(path)) % len(_FILE_LOCKS)]:
+        data = read_json_lenient(path) if path.exists() else {}
+        if not isinstance(data, dict):
+            raise ValueError(f"not a metadata file: {path}")
+        yield data
+        atomic_write_json(path, data)
 
 
 def _fsync_dir(directory: Path) -> None:

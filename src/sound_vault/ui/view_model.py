@@ -2,10 +2,14 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
+import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 from threading import Lock
+import urllib.parse
 from typing import TYPE_CHECKING, Any, Callable
 
 from sound_vault.diagnostics import exception_fields, write_event
@@ -20,17 +24,19 @@ from sound_vault.settings import inbox_path_for_vault
 
 if TYPE_CHECKING:
     from sound_vault.ingest.service import ReconcileReport
-from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
+from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient, update_json
 from sound_vault.vault.indexer import (
     CatalogStats,
     SoundRecord,
-    build_index,
     build_record,
     hydrate_record,
     inspect_catalog_stats,
     resolve_vault_root,
+    scan_index,
     transcript_state,
 )
+from sound_vault.workers.songid import SongID
+from sound_vault.vault.soundprint import ALIKE, Relation, likeness, relation, same_groups, song_from_parts, song_of
 from sound_vault.vault.library_collections import LibraryBin, LibraryCollectionsStore
 from sound_vault.vault.package_writer import (
     PackageImportResult,
@@ -81,6 +87,9 @@ class LibraryViewModel:
         self._catalog_stats = CatalogStats(0, 0, 0, 0, 0)
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sound-vault-index")
         self._lock = Lock()
+        self.prints_dir = index_path.parent / "prints" / index_path.stem
+        self.songid = SongID()
+        self._relations: list[Relation] | None = None
 
     def _migrate_legacy_vault_inbox(self) -> None:
         """One-time, best-effort: copy a pre-existing on-vault inbox to the new
@@ -100,19 +109,39 @@ class LibraryViewModel:
         """Shut down the index executor — call before discarding this view model
         (e.g. switching vaults) so its worker thread doesn't leak."""
         try:
+            self.songid.close()
             self._executor.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001 - teardown best-effort
             pass
 
     def rebuild_index(self) -> int:
+        """Read every sound folder again and replace the index."""
+        return self._index_vault(known={})
+
+    def update_index(self) -> int:
+        """Bring the index up to date, reading only folders that changed since the last
+        scan. Gives the same index as :meth:`rebuild_index`."""
+        try:
+            known = self.db.fingerprints()
+        except sqlite3.Error as exc:  # an unreadable index: replace it
+            write_event("index.fingerprints_unreadable", **exception_fields(exc))
+            known = {}
+        return self._index_vault(known=known)
+
+    def _index_vault(self, *, known: dict[str, str]) -> int:
+        """``known``: music_id -> folder fingerprint for every row now in the index."""
+        incremental = any(known.values())
         write_event(
             "index.rebuild_start",
             vault_root=str(self.vault_root),
             index_path=str(self.index_path),
             load_sidecars=self.load_sidecars,
             sidecar_mode=self.sidecar_mode or "",
+            incremental=incremental,
         )
         try:
+            with self.db.write_lock:
+                self.db.written_ids.clear()
             catalog_stats = inspect_catalog_stats(self.vault_root)
             write_event(
                 "index.catalog_inspected",
@@ -123,20 +152,46 @@ class LibraryViewModel:
                 malformed_rows=catalog_stats.malformed_rows,
                 packaged_sound_folders=catalog_stats.packaged_sound_folders,
             )
-            records = build_index(self.vault_root, load_sidecars=self.load_sidecars, sidecar_mode=self.sidecar_mode)
-            write_event("index.records_built", vault_root=str(self.vault_root), records=len(records))
-            with self._lock:
+            scan = scan_index(
+                self.vault_root,
+                load_sidecars=self.load_sidecars,
+                sidecar_mode=self.sidecar_mode,
+                known={fingerprint: music_id for music_id, fingerprint in known.items() if fingerprint},
+            )
+            total = len(scan.records) + len(scan.unchanged_ids)
+            write_event(
+                "index.records_built", vault_root=str(self.vault_root), records=total, unchanged=len(scan.unchanged_ids)
+            )
+            for record in scan.records:
+                record.has_playable_pointer  # noqa: B018 - remembered, so the list need not work it out
+            unloaded = scan.unchanged_ids - self._records_by_id.keys()
+            unchanged = {record.music_id: record for record in self.db.get_many(list(unloaded))}
+            with self.db.write_lock, self._lock:
                 self._catalog_stats = catalog_stats
-                self._records_by_id = {record.music_id: record for record in records}
-                self.db.rebuild(records)
-            write_event("index.db_rebuilt", index_path=str(self.index_path), records=len(records))
-            return len(records)
+                # The library stays in use during the scan. What the app saved, added or
+                # removed since the scan began is newer than what the scan read.
+                written = set(self.db.written_ids)
+                changed = {r.music_id: r for r in scan.records if r.music_id not in written}
+                newer = {r.music_id: r for r in self.db.get_many(list(written))}
+                if incremental:
+                    gone = known.keys() - scan.unchanged_ids - changed.keys() - written
+                    self.db.delete_many(list(gone))
+                    self.db.upsert_many(list(changed.values()), scan.fingerprints)
+                    kept = {**unchanged, **self._records_by_id}
+                    drop = gone | written
+                    self._records_by_id = {**{k: v for k, v in kept.items() if k not in drop}, **changed, **newer}
+                else:
+                    self._records_by_id = {**changed, **newer}
+                    fingerprints = {k: v for k, v in scan.fingerprints.items() if k not in written}
+                    self.db.rebuild(list(self._records_by_id.values()), fingerprints)
+            write_event("index.db_rebuilt", index_path=str(self.index_path), records=total)
+            return total
         except Exception as exc:
             write_event("index.rebuild_exception", **exception_fields(exc))
             raise
 
-    def rebuild_index_async(self) -> Future[int]:
-        return self._executor.submit(self.rebuild_index)
+    def rebuild_index_async(self, *, full: bool = True) -> Future[int]:
+        return self._executor.submit(self.rebuild_index if full else self.update_index)
 
     @staticmethod
     def play_target_for(record: SoundRecord) -> Path | str | None:
@@ -164,16 +219,23 @@ class LibraryViewModel:
         media_filter: str = "all",
         status_filter: str = "all",
         usage_filter: str = "all",
+        ordered: bool = True,
     ) -> list[SoundRecord]:
+        """Matching sounds, newest first; in no set order with ``ordered=False`` (faster)."""
         # IDs only, then records from the in-memory cache: decoding every row on each
         # keystroke was ~2 s for a 20k-sound library. Only cache misses hit the DB.
         ids = self.db.search_ids(
             query,
+            ordered=ordered,
             duration_filter=duration_filter,
             media_filter=media_filter,
             status_filter=status_filter,
             usage_filter=usage_filter,
         )
+        with self._lock:
+            cached = [self._records_by_id.get(music_id) for music_id in ids]
+        if all(cached):
+            return cached
         with self._lock:
             missing = [music_id for music_id in ids if music_id not in self._records_by_id]
         fetched = {record.music_id: record for record in self.db.get_many(missing)} if missing else {}
@@ -290,7 +352,10 @@ class LibraryViewModel:
         return self._executor.submit(package_imported_sounds, input_path, self.vault_root)
 
     def sounds_needing_enrichment(self, *, limit: int = 500):
-        """Indexed sounds with a TikTok URL but missing artist, artwork, or popularity."""
+        """Indexed sounds with a link but missing artist, artwork, or popularity. Sites other than
+        TikTok rarely say how many videos use a sound, so there the post's details count instead."""
+        from sound_vault.ingest.resolve import classify_platform
+
         out = []
         for r in self.db.search("", limit=10000):
             if not (getattr(r, "canonical_url", "") or "").strip():
@@ -301,7 +366,11 @@ class LibraryViewModel:
             thin = (
                 (r.artist or "").strip() in ("", "Unknown")
                 or r.artwork_path is None
-                or r.usage_count is None
+                or (
+                    r.usage_count is None
+                    if classify_platform(r.canonical_url) in ("tiktok", "unknown")
+                    else not r.raw.get("post")
+                )
                 or ((getattr(r, "transcript_text", "") or "").strip() == "" and has_audio)
             )
             if thin:
@@ -419,21 +488,31 @@ class LibraryViewModel:
         import tempfile
 
         from sound_vault.ingest.factory import build_ingest_service
+        from sound_vault.ingest.resolve import classify_platform
+        from sound_vault.ingest.source_info import fetch_source_info
         from sound_vault.workers.oembed import fetch_sound_metadata
 
-        service = build_ingest_service(vault_root=self.vault_root, db=self.db)
+        # A question about named sounds must not load the speech model.
+        options = {"transcriber": None} if music_ids else {}
+        service = build_ingest_service(vault_root=self.vault_root, db=self.db, **options)
         downloader = service.downloader
-        targets = self.sounds_needing_enrichment(limit=limit)
-        if music_ids:
-            wanted = {str(m) for m in music_ids}
-            targets = [r for r in targets if r.music_id in wanted]
+        if music_ids:  # asked for by name: check them even when nothing looks missing
+            targets = [r for r in (self.db.get(str(m)) for m in music_ids) if r is not None and r.folder_path]
+        else:
+            targets = self.sounds_needing_enrichment(limit=limit)
 
         summary = {"scanned": len(targets), "enriched": 0, "unchanged": 0, "failed": 0, "details": []}
         for record in targets:
             try:
                 with tempfile.TemporaryDirectory(prefix="sc-reenrich-") as td:
-                    def fetch_meta(url, _td=td, _mid=record.music_id):
+                    def fetch_meta(url, _td=td, _mid=record.music_id, _has_cover=record.artwork_path is not None):
                         merged: dict[str, Any] = {}
+                        if classify_platform(url) not in ("tiktok", "unknown"):
+                            merged = fetch_source_info(url)
+                            merged["author"] = merged["post"].get("author_name") or ""
+                            if merged.get("thumbnail") and not _has_cover:
+                                merged["cover_path"] = service._download_thumbnail(merged["thumbnail"], Path(_td), _mid)
+                            return merged
                         cap = getattr(downloader, "capture_metadata_only", None)
                         if cap is not None and url:
                             info = cap(url, dest_dir=Path(_td), music_id=_mid)
@@ -445,6 +524,13 @@ class LibraryViewModel:
                                 "cover_path": info.get("cover_path") or "",
                                 "source_provider": info.get("source_provider") or "",
                             }
+                            if info.get("title") and "/music/" in url:
+                                merged["native_sound"] = {
+                                    "title": info["title"], "artist": author, "url": url,
+                                    "is_original": info.get("sound_is_original"),
+                                }
+                            if info.get("is_commercial") is not None:  # TikTok's own record arrived, so "no song" is an answer too
+                                merged |= {k: info.get(k) for k in ("spotify_url", "album", "is_commercial")}
                         if not merged.get("author") or not merged.get("title"):
                             ext = fetch_sound_metadata(url) if url else {}
                             if not merged.get("author") and ext.get("author_name"):
@@ -652,9 +738,8 @@ class LibraryViewModel:
             meta_path = Path(folder) / "metadata.json"
             if meta_path.exists():
                 try:
-                    data = read_json_lenient(meta_path)
-                    data["user_notes"] = notes
-                    atomic_write_json(meta_path, data)
+                    with update_json(meta_path) as data:
+                        data["user_notes"] = notes
                 except (OSError, ValueError):
                     pass
         self.db.update_user_notes(music_id, notes)
@@ -839,119 +924,19 @@ class LibraryViewModel:
 
     def duplicate_review_groups(self) -> list[DuplicateReviewGroup]:
         reviewed_group_ids = self._reviewed_duplicate_group_ids()
-        return [
-            group
-            for group in load_duplicate_review_groups(self.duplicate_report_path)
-            if group.group_id not in reviewed_group_ids
-        ]
-
-    def duplicate_candidate_preview(self, candidate: dict[str, Any]) -> SoundRecord | None:
-        music_id = str(candidate.get("music_id") or "")
-        if music_id:
-            try:
-                return self.preview_for(music_id)
-            except KeyError:
-                pass
-        folder = self._candidate_folder(candidate)
-        audio = self._existing_candidate_path(candidate.get("local_audio_path") or candidate.get("audio_path"), candidate)
-        if audio is None and folder is not None:
-            audio = next(iter(sorted(folder.glob("*.m4a"))), None)
-        artwork = self._existing_candidate_path(candidate.get("artwork_path") or candidate.get("thumbnail_path"), candidate)
-        duration = candidate.get("duration_seconds")
-        try:
-            duration_seconds = float(duration) if duration not in (None, "") else None
-        except (TypeError, ValueError):
-            duration_seconds = None
-        transcript_text = str(candidate.get("transcript_excerpt") or "").strip()
-        raw = {
-            "tiktok_music_id": music_id,
-            "tiktok_visible_title": str(candidate.get("title") or music_id or "Duplicate candidate"),
-            "source_artist": str(candidate.get("artist") or candidate.get("creator") or ""),
-            "paths": {
-                key: str(value)
-                for key, value in {
-                    "folder": folder,
-                    "audio": audio,
-                    "artwork": artwork,
-                }.items()
-                if value is not None
-            },
-            "duration_seconds": duration_seconds,
-            "transcript": {"text": transcript_text} if transcript_text else {},
-            "duplicate_candidate": candidate,
-        }
-        return SoundRecord(
-            music_id=music_id or "duplicate-candidate",
-            title=str(candidate.get("title") or music_id or "Duplicate candidate"),
-            artist=str(candidate.get("artist") or candidate.get("creator") or ""),
-            tags=(),
-            status=str(candidate.get("status") or "duplicate review"),
-            raw=raw,
-            folder_path=folder,
-            local_audio_path=audio,
-            artwork_path=artwork,
-            transcript_text=transcript_text,
-            duration_seconds=duration_seconds,
-        )
-
-    def duplicate_candidate_play_target(self, candidate: dict[str, Any]) -> Path | str | None:
-        audio = candidate.get("local_audio_path") or candidate.get("audio_path")
-        audio_path = self._existing_candidate_path(audio, candidate)
-        if audio_path is not None:
-            return audio_path
-        music_id = str(candidate.get("music_id") or "")
-        if music_id:
-            try:
-                return self.play_target_for(self.preview_for(music_id))
-            except KeyError:
-                pass
-        folder = self._candidate_folder(candidate)
-        if folder is not None:
-            matches = sorted(folder.glob("*.m4a"))
-            if matches:
-                return matches[0]
-        return None
-
-    def quarantine_duplicate_candidates(
-        self,
-        *,
-        group_id: str,
-        keep_music_id: str,
-        duplicate_music_ids: list[str],
-    ) -> dict[str, Any]:
-        timestamp = datetime.now(UTC).replace(microsecond=0).strftime("%Y%m%dT%H%M%SZ")
-        safe_group = re.sub(r"[^A-Za-z0-9._-]+", "-", group_id).strip("-") or "duplicate-group"
-        quarantine_root = self.vault_root / "reports" / "duplicate-quarantine" / f"{timestamp}-{safe_group}"
-        quarantine_root.mkdir(parents=True, exist_ok=True)
-        group = next((item for item in self.duplicate_review_groups() if item.group_id == group_id), None)
-        candidates = {str(candidate.get("music_id") or ""): candidate for candidate in (group.candidates if group else ())}
-        moved: list[dict[str, str]] = []
-        skipped: list[dict[str, str]] = []
-        keep_folder = self._candidate_folder(candidates.get(keep_music_id, {})) if keep_music_id else None
-        for music_id in duplicate_music_ids:
-            candidate = candidates.get(music_id, {"music_id": music_id})
-            folder = self._candidate_folder(candidate)
-            if folder is None:
-                skipped.append({"music_id": music_id, "reason": "folder missing"})
+        groups = [*self._print_groups(), *load_duplicate_review_groups(self.duplicate_report_path)]
+        with self._lock:
+            known = set(self._records_by_id)
+        shown: set[frozenset[str]] = set()
+        result = []
+        for group in groups:
+            ids = frozenset(str(candidate.get("music_id") or "") for candidate in group.candidates)
+            # A sound print and an old report can name the same pair, or a sound that is gone.
+            if group.group_id in reviewed_group_ids or ids in shown or (known and len(ids & known) < 2):
                 continue
-            if keep_folder is not None and folder == keep_folder:
-                skipped.append({"music_id": music_id, "reason": "same folder as keeper"})
-                continue
-            target = quarantine_root / folder.name
-            suffix = 1
-            while target.exists():
-                target = quarantine_root / f"{folder.name}-{suffix}"
-                suffix += 1
-            shutil.move(str(folder), str(target))
-            moved.append({"music_id": music_id, "from": str(folder), "to": str(target)})
-        decision = self.record_duplicate_decision(
-            group_id=group_id,
-            decision="quarantined_duplicates",
-            keep_music_id=keep_music_id,
-            duplicate_music_ids=duplicate_music_ids,
-            notes=f"Moved {len(moved)} duplicate folder(s) to {quarantine_root}; skipped {len(skipped)}.",
-        )
-        return {"quarantine_root": str(quarantine_root), "moved": moved, "skipped": skipped, "decision": decision}
+            shown.add(ids)
+            result.append(group)
+        return result
 
     @staticmethod
     def _duplicate_candidate_from_record(record: SoundRecord) -> dict[str, Any]:
@@ -971,51 +956,16 @@ class LibraryViewModel:
         }
 
     def _reviewed_duplicate_group_ids(self) -> set[str]:
-        terminal_decisions = {"duplicates", "not_duplicates", "quarantined_duplicates"}
+        terminal_decisions = {"duplicates", "not_duplicates", "quarantined_duplicates"}  # the last one: up to 0.5
         reviewed: set[str] = set()
         for row in self.duplicate_decisions.read_decisions():
             group_id = str(row.get("group_id") or "")
             decision = str(row.get("decision") or "")
             if group_id and decision in terminal_decisions:
                 reviewed.add(group_id)
+            elif decision == "undone":
+                reviewed.discard(group_id)
         return reviewed
-
-    def _existing_candidate_path(self, value: Any, candidate: dict[str, Any]) -> Path | None:
-        if not value:
-            return None
-        try:
-            path = Path(str(value))
-            if path.exists():
-                return path
-        except (OSError, ValueError):
-            return None
-        folder = self._candidate_folder(candidate)
-        if folder is None:
-            return None
-        try:
-            rebased = folder / Path(str(value)).name
-            return rebased if rebased.exists() else None
-        except (OSError, ValueError):
-            return None
-
-    def _candidate_folder(self, candidate: dict[str, Any]) -> Path | None:
-        folder = candidate.get("folder") or candidate.get("folder_path")
-        if folder:
-            try:
-                path = Path(str(folder))
-                if path.exists() and path.is_dir():
-                    return path
-            except (OSError, ValueError):
-                pass
-        music_id = str(candidate.get("music_id") or "")
-        if music_id:
-            try:
-                record = self.preview_for(music_id)
-            except KeyError:
-                return None
-            if record.folder_path is not None and record.folder_path.exists():
-                return record.folder_path
-        return None
 
     def mark_inbox_imported(self, item_id: str) -> None:
         self.inbox.mark_imported(item_id)
@@ -1049,6 +999,166 @@ class LibraryViewModel:
                     self._records_by_id.pop(music_id, None)
                 self._catalog_stats = inspect_catalog_stats(self.vault_root)
         return result
+
+    def keep_one(self, *, group_id: str, keep: str, others: list[str]) -> list[dict[str, Any]]:
+        """Archive the other copies of a sound. The kept one takes over their favorite mark, bins
+        and notes. Returns what :meth:`undo_keep_one` needs."""
+        keeper = self.preview_for(keep)
+        if keeper.local_audio_path is None or not Path(keeper.local_audio_path).exists():
+            raise ValueError("The sound to keep has no audio on this Mac or drive right now.")
+        others = [music_id for music_id in others if music_id and music_id != keep]
+        favorites = set(self.favorite_music_ids())
+        if keep not in favorites and favorites & set(others):
+            self.collections.add_favorite(keep)
+        for collection in self.library_bins():
+            if set(self.library_bin_music_ids(collection.id)) & set(others):
+                self.collections.add_to_bin(collection.id, keep)
+        notes = [keeper.user_notes.strip()]
+        for music_id in others:
+            note = self.preview_for(music_id).user_notes.strip()
+            if note and note not in "\n".join(notes):
+                notes.append(note)
+        if len(notes) > 1:
+            self.set_user_notes(keep, "\n".join(note for note in notes if note))
+        result = self.apply_dedupe_decision(group_id=group_id, keep_music_id=keep, duplicate_music_ids=others)
+        return [{**entry, "group_id": group_id} for entry in result.undo_entries]
+
+    def undo_keep_one(self, entries: list[dict[str, Any]]) -> None:
+        """Bring archived copies back. What the kept sound took over stays with it."""
+        from sound_vault.workers.dedupe_actions import DedupeService
+
+        service = DedupeService(self.vault_root)
+        for entry in entries:
+            service.undo(entry)
+            self._reindex_one(Path(entry["original_folder"]))
+        for group_id in {str(entry["group_id"]) for entry in entries}:
+            self.record_duplicate_decision(group_id=group_id, decision="undone")
+
+    # ------------------------------------------------------------ sound prints and song names
+    def print_path(self, music_id: str) -> Path:
+        """Sound prints stay on this Mac, next to the index. They can always be made again."""
+        return self.prints_dir / f"{urllib.parse.quote(music_id, safe='')}.plist"
+
+    def sounds_to_read(self, *, name_songs: bool) -> list[tuple[str, bool, bool]]:
+        """(music_id, needs a sound print, needs a song name) for sounds with audio, newest first."""
+        try:
+            printed = {entry.name for entry in os.scandir(self.prints_dir)}
+        except OSError:
+            printed = set()
+        with self._lock:
+            records = list(self._records_by_id.values())
+        todo = []
+        for record in records:
+            if record.local_audio_path is None or record.folder_path is None:
+                continue
+            needs_print = self.print_path(record.music_id).name not in printed
+            needs_name = name_songs and not song_of(record)
+            if needs_print or needs_name:
+                todo.append((record.added_at or record.packaged_at, record.music_id, needs_print, needs_name))
+        return [item[1:] for item in sorted(todo, reverse=True)]
+
+    def read_sound(self, music_id: str, *, make_print: bool = True, name_song: bool = False, now: bool = False) -> dict[str, Any] | None:
+        """Read one sound's audio once, for its print and its song. Returns the song (see
+        ``song_from_parts``), or None when Shazam was not asked or did not answer.
+        ``now``: the user waits for this one."""
+        record = self.db.get(music_id)
+        if record is None or record.local_audio_path is None or record.folder_path is None:
+            return None
+        if make_print:
+            self.prints_dir.mkdir(parents=True, exist_ok=True)
+        answer = self.songid.read(
+            Path(record.local_audio_path), print_to=self.print_path(music_id) if make_print else None, ask=name_song, now=now
+        )
+        if answer.get("error"):
+            raise OSError(f"the audio can't be read: {answer['error']}")
+        song = song_from_parts(answer.get("parts") or []) if name_song else None
+        if song is None:
+            return None
+        song["checked_at"] = datetime.now(UTC).isoformat(timespec="seconds")
+        with update_json(Path(record.folder_path) / "metadata.json") as data:
+            data["shazam"] = song
+        self._reindex_one(Path(record.folder_path))
+        return song
+
+    def compare_prints(self, new: "set[str] | None" = None) -> int:
+        """Compare all sound prints with each other, or only the ``new`` sounds with the rest.
+        It happens on this Mac. Returns how many pairs share audio."""
+        with self._lock:
+            known = {self.print_path(music_id).name for music_id in self._records_by_id}
+        paths = [self.prints_dir / entry.name for entry in os.scandir(self.prints_dir) if entry.name in known]
+        rows = []
+        if new and self.has_relations():
+            rows = [[r.sound, r.other, r.kind, r.share, r.shift] for r in self.relations() if not {r.sound, r.other} & new]
+            names = {self.print_path(music_id).stem for music_id in new}
+            pairs = self.songid.match(paths, only=sorted(names))
+            # The other way round as well: a copy must be found in both directions.
+            near = {pair["in"] for pair in pairs} - names
+            if near:
+                few = [path for path in paths if path.stem in near | names]
+                pairs += [pair for pair in self.songid.match(few, only=sorted(near)) if pair["in"] in names]
+        else:
+            pairs = self.songid.match(paths)
+        found = [relation(pair) for pair in pairs]
+        checked: dict[frozenset[str], bool] = {}
+        for r in found:  # a closer look at the few that seem to be copies
+            pair = frozenset((r.sound, r.other))
+            if r.kind == "same" and pair not in checked:
+                files = [self.db.get(urllib.parse.unquote(name)) for name in (r.sound, r.other)]
+                score = likeness(files[0].local_audio_path, files[1].local_audio_path, r.shift)
+                checked[pair] = score is None or score >= ALIKE
+        rows += [
+            [urllib.parse.unquote(r.sound), urllib.parse.unquote(r.other),
+             "alike" if r.kind == "same" and not checked[frozenset((r.sound, r.other))] else r.kind, r.share, r.shift]
+            for r in found
+        ]
+        atomic_write_json(self.prints_dir / "relations.json", rows, indent=None)
+        self._relations = None
+        return len(rows)
+
+    def has_relations(self) -> bool:
+        return (self.prints_dir / "relations.json").exists()
+
+    def forget_relations(self) -> None:
+        """Compare all sound prints again on the next run."""
+        (self.prints_dir / "relations.json").unlink(missing_ok=True)
+
+    def relations(self) -> list[Relation]:
+        if self._relations is None:
+            rows = []
+            if (self.prints_dir / "relations.json").exists():
+                rows = read_json_lenient(self.prints_dir / "relations.json", default=[])
+            self._relations = [Relation(*row) for row in rows]
+        return self._relations
+
+    def related_sounds(self, music_id: str) -> list[Relation]:
+        """Other sounds in the library with the same audio in them, the closest first. In each
+        one ``sound`` is ``music_id``, so "cut" means that the other sound is the longer one."""
+        found: dict[str, Relation] = {}
+        for r in self.relations():
+            if r.sound == music_id:
+                found[r.other] = r
+        for r in self.relations():
+            if r.other == music_id and r.sound not in found:
+                found[r.sound] = Relation(music_id, r.sound, "holds" if r.kind == "cut" else r.kind, r.share, -r.shift)
+        with self._lock:
+            known = [r for r in found.values() if r.other in self._records_by_id]
+        order = {"same": 0, "alike": 0, "cut": 1, "holds": 1, "shares": 2}
+        return sorted(known, key=lambda r: (order[r.kind], -r.share))
+
+    def _print_groups(self) -> list[DuplicateReviewGroup]:
+        with self._lock:
+            records = dict(self._records_by_id)
+        relations = [r for r in self.relations() if r.sound in records and r.other in records]
+        alike = {r.sound for r in relations if r.kind == "alike"}
+        groups = []
+        for ids in same_groups(relations):
+            name = hashlib.sha1("|".join(ids).encode()).hexdigest()[:12]  # noqa: S324 - a name, not a secret
+            groups.append(DuplicateReviewGroup(
+                group_id=f"print-{name}", score=1.0,
+                reason="Listen first: one may have something on top" if alike & set(ids) else "Same recording",
+                candidates=tuple(self._duplicate_candidate_from_record(records[music_id]) for music_id in ids),
+            ))
+        return groups
 
     def import_pending(
         self,

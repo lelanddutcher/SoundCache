@@ -16,7 +16,6 @@ The SQLite index only caches these, so a rebuild recovers them from disk.
 """
 from __future__ import annotations
 
-import json
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,7 +23,8 @@ from pathlib import Path
 
 import numpy as np
 
-from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
+from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient, update_json
+from sound_vault.vault.waveform_io import load_peaks as load_peaks  # re-exported
 
 # 2 added "levels". Sounds analysed at version 1 are re-analysed in the background.
 ANALYSIS_VERSION = 2
@@ -205,36 +205,16 @@ def analyze_sound_folder(folder: Path, audio_path: Path, *, force: bool = False)
         waveform_path,
         {"version": ANALYSIS_VERSION, "peaks": result.peaks, "levels": result.levels, "duration": result.duration},
     )
-    paths = dict(metadata.get("paths") if isinstance(metadata.get("paths"), dict) else {})
-    paths["waveform"] = str(waveform_path)
-    metadata["paths"] = paths
-    metadata["bpm"] = result.bpm
-    metadata["bpm_confidence"] = result.bpm_confidence
-    if not metadata.get("duration_seconds") and result.duration:
-        metadata["duration_seconds"] = result.duration
-    metadata["analysis"] = {
-        "version": ANALYSIS_VERSION,
-        "analyzed_at": datetime.now(UTC).isoformat(timespec="seconds"),
-    }
-    atomic_write_json(metadata_path, metadata)
+    with update_json(metadata_path) as metadata:
+        paths = dict(metadata.get("paths") if isinstance(metadata.get("paths"), dict) else {})
+        paths["waveform"] = str(waveform_path)
+        metadata["paths"] = paths
+        metadata["bpm"] = result.bpm
+        metadata["bpm_confidence"] = result.bpm_confidence
+        if not metadata.get("duration_seconds") and result.duration:
+            metadata["duration_seconds"] = result.duration
+        metadata["analysis"] = {
+            "version": ANALYSIS_VERSION,
+            "analyzed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        }
     return result
-
-
-def load_peaks(path: Path | None) -> list[float] | None:
-    """Read the values to draw from a waveform.json: ``levels`` when present, else the
-    older ``peaks``. None if missing or unreadable."""
-    if path is None:
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    peaks = payload.get("levels") if isinstance(payload.get("levels"), list) else payload.get("peaks")
-    if not isinstance(peaks, list):
-        return None
-    try:
-        return [float(p) for p in peaks]
-    except (TypeError, ValueError):
-        return None

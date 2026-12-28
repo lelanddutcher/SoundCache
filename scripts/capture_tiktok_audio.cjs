@@ -18,10 +18,30 @@ const { spawnSync } = require("child_process");
 const { chromium } = require("playwright");
 const { launchChromium } = require("./launch_chromium.cjs");
 
+// The sound page loads its own record from /api/music/detail. It holds what the page does not
+// show as text: the exact Spotify track behind "Add to Spotify", the album, and whether TikTok
+// treats the sound as a commercial recording. Returns {} for another sound or an odd answer.
+function readMusicDetail(json, soundId) {
+  const m = ((json || {}).musicInfo || {}).music || {};
+  if (!m.id || (soundId && String(m.id) !== String(soundId))) return {};
+  const songs = ((m.tt2dsp || {}).tt_to_dsp_song_infos || []).filter((s) => s && s.platform === 3); // 3 = Spotify
+  const track = songs.map((s) => String(s.song_id || "")).find((id) => /^[A-Za-z0-9]{22}$/.test(id));
+  return {
+    spotifyUrl: track ? `https://open.spotify.com/track/${track}` : "",
+    album: typeof m.album === "string" ? m.album : "",
+    title: typeof m.title === "string" ? m.title : "",
+    original: typeof m.original === "boolean" ? m.original : null,
+    copyrighted: typeof m.isCopyrighted === "boolean" ? m.isCopyrighted : null,
+    duration: typeof m.duration === "number" ? m.duration : null,
+  };
+}
+
 // Scrape sound metadata + cover from the loaded music page; write the sidecar.
 // Best-effort: never throws out — returns true/false.
-async function scrapeAndWriteMeta(page, outFolder, musicId, url, knownSoundId = "") {
+async function scrapeAndWriteMeta(page, outFolder, musicId, url, knownSoundId = "", details = new Map()) {
   try {
+    const soundId = knownSoundId || ((page.url().match(/\/music\/(?:[^/?]*-)?(\d+)/) || [])[1] || "");
+    const detail = readMusicDetail(details.get(soundId), soundId);
     const meta = await page.evaluate(() => {
       const txt = (sel) => { const el = document.querySelector(sel); return el ? (el.textContent || "").trim() : ""; };
       const attr = (sel, a) => { const el = document.querySelector(sel); return el ? (el.getAttribute(a) || "") : ""; };
@@ -129,10 +149,11 @@ async function scrapeAndWriteMeta(page, outFolder, musicId, url, knownSoundId = 
       // nav failed we're still on the video page, and re-deriving the id off it would
       // adopt the sound identity for the video's clip audio (silent mismatch).
       structuredMusicId: knownSoundId || "",
-      original: typeof musicJson.original === "boolean" ? musicJson.original : null,
-      soundDuration: musicJson.soundDuration != null ? musicJson.soundDuration : null,
-      album: musicJson.album || "",
-      spotifyUrl: meta.spotifyUrl || musicJson.spotifyUrl || "",
+      original: typeof musicJson.original === "boolean" ? musicJson.original : detail.original != null ? detail.original : null,
+      copyrighted: detail.copyrighted != null ? detail.copyrighted : null,
+      soundDuration: musicJson.soundDuration != null ? musicJson.soundDuration : detail.duration != null ? detail.duration : null,
+      album: detail.album || musicJson.album || "",
+      spotifyUrl: detail.spotifyUrl || meta.spotifyUrl || musicJson.spotifyUrl || "",
     };
     fs.writeFileSync(path.join(outFolder, `${musicId}_meta.json`), JSON.stringify(metaOut, null, 2));
     return true;
@@ -164,8 +185,13 @@ async function scrapeAndWriteMeta(page, outFolder, musicId, url, knownSoundId = 
   const page = await context.newPage();
 
   const mediaUrls = [];
+  const details = new Map(); // sound id -> TikTok's own record of it
   page.on("response", (resp) => {
     const u = resp.url();
+    if (/\/api\/music\/detail\//.test(u)) {
+      resp.json().then((j) => { const id = j && j.musicInfo && j.musicInfo.music && j.musicInfo.music.id; if (id) details.set(String(id), j); }).catch(() => {});
+      return;
+    }
     const ct = resp.headers()["content-type"] || "";
     if (
       ct.includes("audio") || ct.includes("video") ||
@@ -211,7 +237,7 @@ async function scrapeAndWriteMeta(page, outFolder, musicId, url, knownSoundId = 
     } catch (e) { /* nav failed -> stay on the original page, resolvedSoundId stays "" */ }
 
     if (metaOnly) {
-      await scrapeAndWriteMeta(page, outFolder, musicId, url, resolvedSoundId);
+      await scrapeAndWriteMeta(page, outFolder, musicId, url, resolvedSoundId, details);
       console.log(path.join(outFolder, `${musicId}_meta.json`));
       await browser.close();
       process.exit(0);
@@ -319,7 +345,7 @@ async function scrapeAndWriteMeta(page, outFolder, musicId, url, knownSoundId = 
 
     if (best.path) {
       fs.renameSync(best.path, audioPath);
-      await scrapeAndWriteMeta(page, outFolder, musicId, url, resolvedSoundId);
+      await scrapeAndWriteMeta(page, outFolder, musicId, url, resolvedSoundId, details);
       console.error(`captured audio (${best.dur > 0 ? best.dur.toFixed(1) + "s" : "len?"})`);
       console.log(audioPath);
     } else {

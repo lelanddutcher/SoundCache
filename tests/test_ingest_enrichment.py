@@ -191,8 +191,8 @@ def test_reenrich_existing_does_not_overwrite_present_values(tmp_path):
 
 
 def test_ingest_enriches_non_tiktok_from_ytdlp(tmp_path, monkeypatch):
-    """Instagram/YouTube: artwork + popularity + provider come from yt-dlp's own
-    metadata (thumbnail + view_count) since there's no TikTok page-scrape."""
+    """Instagram/YouTube: artwork and provider come from yt-dlp's own metadata. Views of a
+    post are not uses of a sound, so popularity stays unknown."""
     from sound_vault.ingest.download import DownloadResult
 
     class _IGDownloader:
@@ -221,7 +221,7 @@ def test_ingest_enriches_non_tiktok_from_ytdlp(tmp_path, monkeypatch):
     md = json.loads((out.folder / "metadata.json").read_text())
     assert md["platform"] == "instagram"
     assert md["source_provider"] == "instagram"
-    assert md["usage_count"] == 50000
+    assert md["usage_count"] is None
     assert md["paths"]["artwork"]  # cover copied from the yt-dlp thumbnail
     assert md["tiktok_visible_title"] == "Video by wemetatedc"
     assert md["tiktok_author_or_copyright"] == "Sivan & Chef"

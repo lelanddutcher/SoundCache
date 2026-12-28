@@ -20,7 +20,9 @@ from sound_vault.ingest.download import AudioDownloader
 from sound_vault.ingest.package import PackagedSound, Tagger, ffmpeg_embed_tags, package_sound
 from sound_vault.ingest.resolve import ResolvedSource, resolve
 from sound_vault.ingest.shortcut_inbox import ShortcutInboxItem, ShortcutInboxStore
-from sound_vault.vault.metadata_io import atomic_write_json, read_json_lenient
+from sound_vault.ingest.song import song_fields
+from sound_vault.ingest.source_info import combine, page_info, sound_name
+from sound_vault.vault.metadata_io import read_json_lenient, update_json
 
 ResolveSource = Callable[[str], ResolvedSource]
 IndexUpdater = Callable[[PackagedSound], None]
@@ -270,15 +272,21 @@ class IngestService:
         # video caption/uploader so the catalog entry reflects the sound.
         track = str(info.get("track") or "").strip()
         track_artist = str(info.get("artist") or "").strip()
+        name, maker = ("", "") if resolved.platform == "tiktok" else sound_name(
+            info, site=info.get("extractor") or resolved.platform
+        )
         if resolved.platform == "tiktok" and resolved.kind == "music":
             # A real slug (from a direct /music/<name>-<id> share) is a good title;
             # otherwise use what the capture/oEmbed actually scraped.
             title = slug_title or download_title or "Unknown"
+        elif name:
+            title, artist = name, maker or artist
         elif track:
             title = track
             artist = track_artist or artist
         else:
             title = download_title or slug_title or "Unknown"
+            artist = maker or artist
         return title, artist
 
     def ingest_url(
@@ -372,8 +380,8 @@ class IngestService:
     def _enrich_and_package(self, resolved, download, music_id: str, url: str, note: str, source: str, work: Path):
         """Enrich the download's metadata (oEmbed / provider / artwork), then package it
         into the vault. Raises if the audio can't be packaged (e.g. ffmpeg can't tag it)."""
-        title, artist = self._title_artist(resolved, download.info)
-        info = {**download.info, "_method": download.method}
+        info = {**combine(download.info, page_info(resolved.final_url or url)), "_method": download.method}
+        title, artist = self._title_artist(resolved, info)
         # Fill a still-thin title/author via oEmbed (capture sidecar wins when present).
         if resolved.platform == "tiktok" and (title in ("", "Unknown") or not artist):
             extra = self._enrich_via_oembed(resolved.canonical_url or url)
@@ -386,14 +394,20 @@ class IngestService:
         # Platform-agnostic enrichment from yt-dlp's own metadata when the scrape didn't supply it.
         if not info.get("source_provider") and resolved.platform not in ("", "unknown"):
             info["source_provider"] = resolved.platform
-        if info.get("usage_count") is None:
-            count = info.get("view_count") or info.get("like_count")
-            if count is not None:
-                info["usage_count"] = count
+        if resolved.platform != "tiktok":
+            info["artist"] = artist  # the library shows source_artist
         if not info.get("cover_path") and info.get("thumbnail"):
             thumb = self._download_thumbnail(str(info["thumbnail"]), work, music_id)
             if thumb is not None:
                 info["cover_path"] = str(thumb)
+        if info.get("spotify_url"):
+            info.update(song_fields(info))
+        if resolved.platform == "tiktok" and resolved.kind == "music":
+            info["native_sound"] = {
+                "title": title, "artist": artist, "url": resolved.canonical_url or "",
+                "is_original": info["native_sound"].get("is_original")
+                if info.get("sound_is_original") is None else info["sound_is_original"],
+            }
         return package_sound(
             vault_root=self.vault_root,
             music_id=music_id,
@@ -440,34 +454,8 @@ class IngestService:
             raise RuntimeError(f"primary file unusable ({pkg_exc}); Playwright fallback failed: {fb_download.error}")
         return self._enrich_and_package(resolved, fb_download, music_id, url, note, source, work)
 
-    def reenrich_existing(
-        self,
-        *,
-        folder: Path,
-        music_id: str,
-        canonical_url: str,
-        fetch_meta: "Callable[[str], dict]",
-    ) -> dict:
-        """Refresh metadata for an already-packaged sound IN PLACE.
-
-        ``fetch_meta(canonical_url)`` returns enriched fields (title / author /
-        usage_count / cover_path / source_provider). Only fills gaps — never
-        overwrites a non-empty value — and never re-downloads or touches the
-        existing audio. Updates metadata.json + cover artwork and re-indexes.
-        Returns a small summary dict ({status, filled:[...]}).
-        """
-        folder = Path(folder)
-        meta_path = folder / "metadata.json"
-        if not meta_path.exists():
-            return {"status": "skipped", "music_id": music_id, "reason": "no metadata.json"}
-        try:
-            metadata = read_json_lenient(meta_path)
-        except (OSError, json.JSONDecodeError) as exc:
-            return {"status": "failed", "music_id": music_id, "reason": f"unreadable metadata: {exc}"}
-
-        enriched = fetch_meta(canonical_url) or {}
-        filled: list[str] = []
-
+    def _fill_gaps(self, folder: Path, metadata: dict, enriched: dict, song: dict, filled: list[str]) -> None:
+        """Put what the source said into ``metadata`` where it has nothing yet."""
         author = str(enriched.get("author") or enriched.get("author_name") or "").strip()
         if author and str(metadata.get("tiktok_author_or_copyright") or "").strip() in ("", "Unknown"):
             metadata["tiktok_author_or_copyright"] = author
@@ -488,6 +476,8 @@ class IngestService:
                 filled.append("popularity")
             except (TypeError, ValueError):
                 pass
+
+        self._merge_source_info(metadata, enriched, filled)
 
         provider = str(enriched.get("source_provider") or "").strip()
         if provider and not metadata.get("source_provider"):
@@ -511,10 +501,47 @@ class IngestService:
                 except OSError:
                     pass
 
-        # Persist the metadata-gap fills first (transcription re-reads this file).
+        if "spotify_url" in enriched:
+            if enriched["spotify_url"] and not metadata.get("spotify_url"):
+                metadata.update(song)
+                filled.append("song")
+            elif not metadata.get("song_checked_at"):
+                filled.append("song check")
+            metadata["song_checked_at"] = self._now()
         if filled:
-            metadata["packaged_at"] = self._now()
-            atomic_write_json(meta_path, metadata)
+            # Not packaged_at: the library lists the newest first by it, and this sound is not new.
+            metadata["enriched_at"] = self._now()
+
+    def reenrich_existing(
+        self,
+        *,
+        folder: Path,
+        music_id: str,
+        canonical_url: str,
+        fetch_meta: "Callable[[str], dict]",
+    ) -> dict:
+        """Refresh metadata for an already-packaged sound IN PLACE.
+
+        ``fetch_meta(canonical_url)`` returns enriched fields (title / author /
+        usage_count / cover_path / source_provider). Only fills gaps — never
+        overwrites a non-empty value — and never re-downloads or touches the
+        existing audio. Updates metadata.json + cover artwork and re-indexes.
+        Returns a small summary dict ({status, filled:[...]}).
+        """
+        folder = Path(folder)
+        meta_path = folder / "metadata.json"
+        if not meta_path.exists():
+            return {"status": "skipped", "music_id": music_id, "reason": "no metadata.json"}
+        # Everything slow comes before the read, so that a note saved meanwhile is not
+        # overwritten with the older file.
+        enriched = fetch_meta(canonical_url) or {}
+        song = song_fields(enriched) if enriched.get("spotify_url") else {}
+        filled: list[str] = []
+        try:
+            with update_json(meta_path) as metadata:
+                self._fill_gaps(folder, metadata, enriched, song, filled)
+        except (OSError, ValueError) as exc:
+            return {"status": "failed", "music_id": music_id, "reason": f"unreadable metadata: {exc}"}
 
         # Transcript is its own gap: transcribe existing audio in place if missing.
         audio = self._existing_audio(folder)
@@ -539,6 +566,23 @@ class IngestService:
             except Exception:  # noqa: BLE001 - re-index failure shouldn't lose the metadata write
                 pass
         return {"status": "enriched", "music_id": music_id, "filled": filled}
+
+    @staticmethod
+    def _merge_source_info(metadata: dict, enriched: dict, filled: list[str]) -> None:
+        """Newer facts about the post and the platform's sound win; unknown ones change nothing."""
+        merged = combine(metadata, {key: enriched.get(key) for key in ("post", "native_sound")})
+        for key, label in (("post", "post"), ("native_sound", "platform sound")):
+            if merged[key] and merged[key] != metadata.get(key):
+                metadata[key] = merged[key]
+                filled.append(label)
+        # "Video by <handle>" was the only name an Instagram sound could get before.
+        handle = (metadata.get("post") or {}).get("author_handle")
+        if handle and metadata.get("tiktok_visible_title") == f"Video by {handle}":
+            title, artist = sound_name(metadata, site=str(metadata.get("platform") or ""))
+            if title:
+                metadata["tiktok_visible_title"] = title
+                metadata["tiktok_author_or_copyright"] = metadata["source_artist"] = artist
+                filled.append("title")
 
     @staticmethod
     def _existing_audio(folder: Path) -> Path | None:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 import json
 from pathlib import Path
@@ -173,7 +173,8 @@ def _search_hits(records: list[Any], terms: list[str]) -> int:
     hits = 0
     needles = [term.casefold() for term in terms if term]
     for record in records:
-        haystack = json.dumps(getattr(record, "__dict__", record), ensure_ascii=False, default=str).casefold()
+        values = {f.name: getattr(record, f.name) for f in fields(record)} if is_dataclass(record) else record
+        haystack = json.dumps(values, ensure_ascii=False, default=str).casefold()
         if any(needle in haystack for needle in needles):
             hits += 1
     return hits

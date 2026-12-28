@@ -90,26 +90,18 @@ def chromium_install_command() -> list[str]:
 
 
 @dataclass(frozen=True)
-class TikTokAuthStatus:
+class SessionStatus:
     connected: bool
     expires_at: datetime | None
     days_left: int | None
     reason: str  # short, human-readable
 
     @property
-    def headline(self) -> str:
-        if not self.connected:
-            return "TikTok not connected"
-        if self.days_left is not None:
-            return f"TikTok connected · session active ({self.days_left} days left)"
-        return "TikTok connected · session active"
-
-    @property
     def expiring_soon(self) -> bool:
         return self.connected and self.days_left is not None and self.days_left <= 7
 
 
-def connection_status(path: Path | None = None, *, now: datetime | None = None) -> TikTokAuthStatus:
+def connection_status(path: Path | None = None, *, now: datetime | None = None) -> SessionStatus:
     """Inspect the saved session: connected? when does it expire?
 
     "Connected" means a usable session cookie exists and hasn't expired. Reads
@@ -118,20 +110,20 @@ def connection_status(path: Path | None = None, *, now: datetime | None = None) 
     path = path or state_path()
     now = now or datetime.now(timezone.utc)
     if not path.exists():
-        return TikTokAuthStatus(False, None, None, "No TikTok login saved yet.")
+        return SessionStatus(False, None, None, "No TikTok login saved yet.")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return TikTokAuthStatus(False, None, None, "Saved login is unreadable — reconnect.")
+        return SessionStatus(False, None, None, "Saved login is unreadable — reconnect.")
     cookies = data.get("cookies") if isinstance(data, dict) else None
     if not isinstance(cookies, list):
-        return TikTokAuthStatus(False, None, None, "Saved login has no cookies — reconnect.")
+        return SessionStatus(False, None, None, "Saved login has no cookies — reconnect.")
     session = [
         c for c in cookies
         if isinstance(c, dict) and c.get("name") in _SESSION_COOKIES and c.get("value")
     ]
     if not session:
-        return TikTokAuthStatus(False, None, None, "Saved login is missing the TikTok session — reconnect.")
+        return SessionStatus(False, None, None, "Saved login is missing the TikTok session — reconnect.")
     # Earliest positive expiry across the session cookies (<=0 == session cookie).
     expiries = [
         float(c["expires"]) for c in session
@@ -139,12 +131,12 @@ def connection_status(path: Path | None = None, *, now: datetime | None = None) 
     ]
     if not expiries:
         # Session cookies present but no expiry recorded — treat as active.
-        return TikTokAuthStatus(True, None, None, "TikTok session active.")
+        return SessionStatus(True, None, None, "TikTok session active.")
     expires_at = datetime.fromtimestamp(min(expiries), tz=timezone.utc)
     if expires_at <= now:
-        return TikTokAuthStatus(False, expires_at, 0, "TikTok session expired — reconnect.")
+        return SessionStatus(False, expires_at, 0, "TikTok session expired — reconnect.")
     days_left = max(0, (expires_at - now).days)
-    return TikTokAuthStatus(True, expires_at, days_left, "TikTok session active.")
+    return SessionStatus(True, expires_at, days_left, "TikTok session active.")
 
 
 def is_valid_state_file(path: Path) -> bool:

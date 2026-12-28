@@ -12,7 +12,7 @@ Sound Cache ships is listed here with the version it is pinned to and why.
 | Playwright (JS driver) | **1.65.2** | `package.json` (exact) | Newest release built for Chrome 159. 1.66 expects Chromium 160+, which is ahead of Chrome stable. |
 | Node.js (runs the capture scripts) | **24.24.0** (LTS) | `packaging/vendor.json` (sha256) | October 20–21 security release: 10 CVEs incl. CVE-2026-111497 (Brotli decoder RCE, on CISA KEV). Patched floors: 22.23.4 / 24.22.1 / 26.12.1. |
 | FFmpeg + ffprobe (decodes every saved sound) | **9.0.2** | `packaging/vendor.json` (sha256) | The previous source, `ffmpeg-static`, ships FFmpeg 6.1.1 (2023). 9.0.2 is upstream's newest release. |
-| yt-dlp | ≥ **2026.10.26** | `pyproject.toml` | Runs on every shared link. |
+| yt-dlp | ≥ **2026.12.12** | `pyproject.toml` | Runs on every shared link. |
 | PySide6 / Qt | ≥ **6.12** | `pyproject.toml` | Current Qt with its security fixes. |
 | certifi (CA store bundled in the app) | ≥ **2026.10.19** | `pyproject.toml` | Current root store. |
 | Relay worker tooling (wrangler, vitest plugin) | wrangler **4.157.0**, plugin **1.5.1** | `relay-worker/package.json` | Older versions pulled vulnerable `undici` (DoS, SRI bypass) and `zod` (memory exhaustion). Dev/deploy tooling, not runtime: the Worker itself has no dependencies. |
