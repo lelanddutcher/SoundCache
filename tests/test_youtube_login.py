@@ -52,6 +52,15 @@ def _downloader(answers, seen):
     return YtDlpDownloader(extract=extract, probe_audio=lambda path: True)
 
 
+def test_a_cookie_file_from_chrome_is_read(cookies):
+    # yt-dlp copies Chrome's expiry as it is: microseconds since 1601.
+    _save(cookies, ends=13_473_030_293_482_853)
+    status = youtube_auth.connection_status(now=datetime(2026, 12, 27, tzinfo=timezone.utc))
+    assert status.connected and status.expires_at.date().isoformat() == "2027-12-11" and status.days_left == 349
+    _save(cookies, ends=10**30)
+    assert youtube_auth.connection_status().connected
+
+
 def test_the_login_is_used_only_when_youtube_asks(cookies, tmp_path):
     def run(*answers):
         seen = []

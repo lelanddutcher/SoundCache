@@ -54,12 +54,28 @@ def connection_status(path: Path | None = None, *, now: datetime | None = None) 
     login = next((c for c in jar if c.name == "LOGIN_INFO" and c.value), None)
     if login is None:
         return SessionStatus(False, None, None, "Saved login is not complete. Connect again.")
-    if not login.expires:
+    ends = _end_of(login.expires)
+    if ends is None:
         return SessionStatus(True, None, None, "YouTube session active.")
-    ends = datetime.fromtimestamp(login.expires, tz=timezone.utc)
     if ends <= now:
         return SessionStatus(False, ends, 0, "YouTube session expired. Connect again.")
     return SessionStatus(True, ends, (ends - now).days, "YouTube session active.")
+
+
+# Chrome counts in microseconds from 1601, and yt-dlp copies such a value as it is.
+_CHROME_EPOCH_OFFSET = 11_644_473_600
+_SECONDS_LIMIT = 10**11  # later than the year 5000 in seconds
+
+
+def _end_of(expires: int | None) -> datetime | None:
+    """When a cookie ends, also for a value in Chrome's own unit. None when it is unknown."""
+    if not expires:
+        return None
+    seconds = expires / 1_000_000 - _CHROME_EPOCH_OFFSET if expires > _SECONDS_LIMIT else expires
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def is_valid_state_file(path: Path) -> bool:
