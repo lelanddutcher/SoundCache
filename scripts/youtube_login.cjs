@@ -9,11 +9,20 @@
  * Then the window closes, a hidden browser reads the profile, and the profile is deleted.
  * Only youtube.com cookies are kept, not the ones of the Google account.
  *
- * YouTube replaces the cookies of an open page all the time, which would end the saved session.
- * That is why the sign-in ends on /robots.txt, a page without scripts.
+ * After the sign-in, Google sends the window to YouTube's /signin, which sets LOGIN_INFO and then
+ * goes on to the address in `next`. YouTube accepts only addresses it knows there: for anything
+ * else, such as /robots.txt, it shows "Oops… Invalid url forwarding parameter" and sets nothing.
+ * So `next` is YouTube's home page, as on YouTube's own sign-in button. The window closes about a
+ * second after LOGIN_INFO arrives, and the cookies are read from the profile after that, so the
+ * saved copy is the newest one.
+ *
+ * `--check` tests that one step: it opens YouTube's /signin with our `next`, without a Google
+ * sign-in, in a hidden browser, and fails if YouTube calls the address invalid.
  *
  * Usage: node youtube_login.cjs <out_cookies.txt> [sign-in page] [cookie domain]
- * Exit:  0 = saved   2 = bad usage   5 = error   6 = closed or stopped first   7 = timed out
+ *        node youtube_login.cjs --check
+ * Exit:  0 = saved (or check passed)   2 = bad usage   5 = error   6 = closed or stopped first
+ *        7 = timed out   8 = YouTube refused the return address
  */
 "use strict";
 const fs = require("fs");
@@ -25,16 +34,16 @@ const { DatabaseSync } = require("node:sqlite");
 const { chromium } = require("playwright");
 
 const OUT = process.argv[2];
-const NEXT = "https://www.youtube.com/signin?action_handle_signin=true&app=desktop&next=%2Frobots.txt";
+const NEXT = `https://www.youtube.com/signin?action_handle_signin=true&app=desktop&next=${encodeURIComponent("https://www.youtube.com/")}`;
 const LOGIN_URL =
   process.argv[3] || `https://accounts.google.com/ServiceLogin?service=youtube&continue=${encodeURIComponent(NEXT)}`;
 const DOMAIN = process.argv[4] || "youtube.com";
 const TIMEOUT_MS = 10 * 60 * 1000; // two-step sign-in takes a while
 const ARGS = [
-  // As in tiktok_login.cjs: no microphone or camera request, and no speech engine (it can hang).
-  "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
-  "--disable-speech-api", "--disable-speech-synthesis-api", "--mute-audio",
-  "--no-first-run", "--no-default-browser-check",
+  // Only flags that Chrome takes without a warning bar ("unsupported command-line flag"): the
+  // window is the user's, and a warning there makes the sign-in look unsafe. A sign-in page asks
+  // for no camera or microphone, so the media flags of tiktok_login.cjs are not needed here.
+  "--mute-audio", "--no-first-run", "--no-default-browser-check",
   // The profile lives for a minute: no question for the user's keychain. Both browsers need it.
   "--use-mock-keychain", "--password-store=basic",
 ];
@@ -68,7 +77,31 @@ function cookiesTxt(cookies) {
   return `# Netscape HTTP Cookie File\n# Sound Cache: YouTube session. Keep it private.\n\n${lines.join("\n")}\n`;
 }
 
+async function checkReturn() {
+  const browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath(), args: ARGS });
+  try {
+    const page = await browser.newPage({ locale: "en-US" });
+    await page.goto(NEXT, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForFunction(() => document.body && /\S/.test(document.body.innerText), null, { timeout: 15000 });
+    await page.waitForTimeout(1000);
+    const text = await page.evaluate(() => document.body.innerText);
+    const host = new URL(page.url()).hostname;
+    console.log(`${page.url()}\n${text.replace(/\s+/g, " ").slice(0, 200)}`);
+    return host.endsWith("youtube.com") && !/forwarding parameter/i.test(text) ? 0 : 8;
+  } finally {
+    await browser.close();
+  }
+}
+
 (async () => {
+  if (OUT === "--check") {
+    try {
+      process.exit(await checkReturn());
+    } catch (error) {
+      console.error("check error:", (error && error.message) || String(error));
+      process.exit(5);
+    }
+  }
   if (!OUT) {
     console.error("usage: youtube_login.cjs <out_cookies.txt>");
     process.exit(2);
