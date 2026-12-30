@@ -6,8 +6,9 @@ name: package
 # present and runnable, waveform/BPM analysis through the bundled ffmpeg, and the main
 # window building offscreen. Signing and notarization stay on the founder's Mac.
 #
-# The zipped unsigned app is uploaded so it can be tried without building locally:
-#   unzip, then `xattr -dr com.apple.quarantine "Sound Cache.app"` (it is not notarized).
+# Run it by hand (workflow_dispatch) to get the zipped unsigned app, to try it without building
+# locally: unzip, then `xattr -dr com.apple.quarantine "Sound Cache.app"` (it is not notarized).
+# Pushes and pull requests upload only the small self-test result: the app is about 530 MB.
 
 on:
   pull_request:
@@ -76,11 +77,19 @@ jobs:
           test "$plist" = "$want" || { echo "Info.plist says $plist, pyproject says $want"; exit 1; }
           du -sh "dist/Sound Cache.app"
       - name: Zip the unsigned app
+        if: github.event_name == 'workflow_dispatch'
         run: ditto -c -k --keepParent "dist/Sound Cache.app" SoundCache-unsigned-arm64.zip
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: SoundCache-unsigned-arm64
           path: |
             SoundCache-unsigned-arm64.zip
             selftest.json
-          retention-days: 7
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'workflow_dispatch'
+        with:
+          name: selftest
+          path: selftest.json
+          retention-days: 3

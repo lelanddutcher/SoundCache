@@ -23,8 +23,9 @@ Budget: about 30 minutes, plus a build/notarize cycle if it all checks out.
 
 ### Quick look without building (optional)
 
-Every push builds an unsigned Apple Silicon app in the `package` workflow. On the PR, open
-**Checks → package → Summary → Artifacts → SoundCache-unsigned-arm64**, unzip it, then
+The `package` workflow builds an unsigned Apple Silicon app. To download it, run the workflow
+by hand (**Actions → package → Run workflow**, on your branch). Then open that run's
+**Summary → Artifacts → SoundCache-unsigned-arm64** (kept for 3 days), unzip it, then
 right-click `Sound Cache.app` → **Open** (it is not signed, so a double-click is blocked).
 It already passed its own self-test in CI. Run
 `"Sound Cache.app/Contents/MacOS/Sound Cache" --self-test` to repeat that on your Mac.
