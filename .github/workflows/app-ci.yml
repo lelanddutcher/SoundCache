@@ -112,7 +112,7 @@ jobs:
         with:
           name: screenshots-${{ matrix.os }}
           path: screenshots/
-          retention-days: 14
+          retention-days: 3
 
   # 20k-sound library: refresh, search keystroke, sort change, first paint and
   # scroll-frame time against budgets (scripts/bench_library.py). Catches an O(n²)
@@ -150,4 +150,4 @@ jobs:
         with:
           name: bench-${{ matrix.os }}
           path: bench.json
-          retention-days: 14
+          retention-days: 3
